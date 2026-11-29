@@ -124,6 +124,10 @@
           <input type="number" min="5" step="10" :value="form.forecast.horizon ?? ''" @input="setHorizon" />
         </label>
       </div>
+      <label class="check">
+        <input type="checkbox" v-model="form.forecast.seasonal" />
+        自动季节项（检测周期，同时用于 ARIMA 与 LSTM）
+      </label>
 
       <div class="subhead">ARIMA</div>
       <label class="check">

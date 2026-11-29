@@ -10,6 +10,7 @@ from .lstm_model import fit_lstm
 from .metrics import describe_series, forecast_metrics
 from .preprocess import clean_series
 from .runlog import add_step, elapsed_ms
+from .seasonality import detect_period
 
 logger = logging.getLogger(__name__)
 
@@ -48,18 +49,27 @@ def run_forecast(generator: GeneratorConfig, forecast: ForecastConfig) -> dict:
     add_step(logs, "split", f"切分完成：训练 {len(train)}，测试 {len(test)}", 0.0)
     logger.info("开始预测: 样本=%d 训练=%d 测试=%d", count, len(train), len(test))
 
-    arima_result = fit_arima(train, len(test), forecast.arima)
+    started = time.perf_counter()
+    period = detect_period(train) if forecast.seasonal else None
+    if period:
+        seasonal_message = f"检测到主周期 {period}，ARIMA 使用季节项，LSTM 加入周期特征"
+    else:
+        seasonal_message = "未检测到显著周期，使用非季节模型"
+    add_step(logs, "seasonal", seasonal_message, elapsed_ms(started))
+
+    arima_result = fit_arima(train, len(test), forecast.arima, period)
     if arima_result.get("order"):
         mode = "自动定阶" if forecast.arima.auto else "手动阶数"
+        seasonal_note = f"，季节周期 {period}" if period else ""
         arima_message = (
-            f"ARIMA {mode}完成，选中 {tuple(arima_result['order'])}，"
+            f"ARIMA {mode}完成，选中 {tuple(arima_result['order'])}{seasonal_note}，"
             f"AIC {arima_result['aic']:.2f}"
         )
     else:
         arima_message = f"ARIMA 拟合失败：{arima_result.get('error')}"
     add_step(logs, "arima", arima_message, arima_result.get("elapsed_ms", 0.0))
 
-    lstm_result = fit_lstm(train, len(test), forecast.lstm)
+    lstm_result = fit_lstm(train, len(test), forecast.lstm, period)
     if lstm_result.get("error"):
         lstm_message = f"LSTM 训练失败：{lstm_result['error']}"
     else:
@@ -97,6 +107,7 @@ def run_forecast(generator: GeneratorConfig, forecast: ForecastConfig) -> dict:
         "series": series,
         "split_index": split,
         "horizon": len(test),
+        "seasonal_period": period,
         "test_actual": [round(float(v), 6) for v in test],
         "stats": stats,
         "arima": arima_result,

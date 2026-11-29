@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import warnings
 
 import numpy as np
@@ -31,6 +32,11 @@ def forecast_metrics(actual, predicted) -> dict:
     return {"mae": mae, "rmse": rmse, "mape": mape, "r2": r2}
 
 
+def _finite(value: float) -> float | None:
+    value = float(value)
+    return value if math.isfinite(value) else None
+
+
 def describe_series(arr: np.ndarray, missing: int) -> dict:
     a = np.asarray(arr, dtype=float)
     adf_pvalue = None
@@ -51,7 +57,7 @@ def describe_series(arr: np.ndarray, missing: int) -> dict:
         "q50": float(np.percentile(a, 50)),
         "q75": float(np.percentile(a, 75)),
         "max": float(np.max(a)),
-        "skew": float(stats.skew(a)),
-        "kurtosis": float(stats.kurtosis(a)),
+        "skew": _finite(stats.skew(a)),
+        "kurtosis": _finite(stats.kurtosis(a)),
         "adf_pvalue": adf_pvalue,
     }

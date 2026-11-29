@@ -29,8 +29,8 @@
         ├──────────────┬──────────────┐
         ▼              ▼              ▼
    描述统计        ARIMA 分支      LSTM 分支
-   (均值/方差/      (差分+定阶+      (滑窗+标准化+
-    分位数/ADF)      预测+置信区间)   训练+递归预测)
+   (均值/方差/      (差分+定阶      (滑窗+标准化+
+    分位数/ADF)      (AIC)+预测)     训练+递归预测)
         │              │              │
         └──────────────┴──────────────┘
                        ▼
@@ -128,6 +128,7 @@
 
 | type | 参数 | 特点 |
 | --- | --- | --- |
+| `none` | - | 不叠加噪声，输出即基准曲线 |
 | `gaussian` | `sigma` | 白噪声，最常用 |
 | `uniform` | `bound` | 均匀分布，范围 `[-bound, bound]` |
 | `student_t` | `df` | 厚尾，模拟偶发跳变 |
@@ -198,12 +199,13 @@ class GeneratorConfig:
 
 ### 5.1 处理流程
 
-输入是生成器输出的 `y` 序列，处理分四步：
+输入是生成器输出的 `y` 序列，处理分五步：
 
 1. 预处理：缺失值处理，得到干净序列。
 2. 切分：选出最后一段作为测试段，测试段长度就是预测步数 `horizon`。
-3. 训练与预测：ARIMA 和 LSTM 各自在训练段上拟合，预测测试段，同时给出训练段的拟合值。
-4. 汇总：对两个模型在测试段上算同一组指标，连同描述统计一起返回。
+3. 周期检测：在训练段上做去趋势频谱分析，检测显著主周期；关闭季节项时跳过。
+4. 训练与预测：ARIMA 和 LSTM 各自在训练段上拟合，预测测试段，同时给出训练段的拟合值。
+5. 汇总：对两个模型在测试段上算同一组指标，连同描述统计一起返回。
 
 预测步数有两种给法，`horizon` 优先：
 
@@ -215,11 +217,53 @@ clean = preprocess(y)
 horizon = cfg.horizon or int(len(clean) * cfg.test_ratio)
 split = len(clean) - horizon
 train, test = clean[:split], clean[split:]
-arima_result = run_arima(train, horizon=horizon)
-lstm_result = run_lstm(train, horizon=horizon, config=lstm_config)
+period = detect_period(train) if cfg.seasonal else None
+arima_result = run_arima(train, horizon=horizon, period=period)
+lstm_result = run_lstm(train, horizon=horizon, config=lstm_config, period=period)
 ```
 
 界面上的 `test_ratio` 和 `horizon` 同时保留，两者都填时按 `horizon` 执行，并在结果里回显实际使用的 `split_index` 和 `horizon`，避免误解。边界检查：`horizon` 至少为 `lookback + 1`，且不超过 `N - 30`，否则训练段太短无法建模，返回 400。
+
+#### 预测数据链路
+
+```text
+生成器 y(t)
+   │
+   ├─ 预处理：缺失插值 ──────────────────────────► clean
+   │
+   ├─ 切分：前 N-H 点为训练段，后 H 点为测试段 ──► train / test
+   │
+   ├─ 周期检测（seasonal=true）：去趋势 + 频谱峰值 ─► period
+   │
+   ├──────────────── ARIMA 分支 ────────────────┐
+   │  period 存在？                             │
+   │    是 → 去趋势 + 相位均值，得到去季节序列     │
+   │    否 → 直接使用训练段                      │
+   │  候选阶数：                                 │
+   │    auto=false → 只用固定 (p,d,q)            │
+   │    auto=true  → 遍历 p×d×q 网格             │
+   │  逐个拟合，跳过不收敛的阶数，比较 AIC         │
+   │  取 AIC 最小且有限的模型                     │
+   │  预测 H 步 + 95% 置信区间                    │
+   │  还原趋势和季节 ──► fitted / forecast / conf_int
+   └────────────────────────────────────────────┘
+   │
+   ├──────────────── LSTM 分支 ─────────────────┐
+   │  有周期 → 去趋势 + 附加 sin/cos 周期特征      │
+   │  用训练段均值/方差做 z-score                 │
+   │  构造滑窗，按时间顺序切出训练/验证            │
+   │  训练（验证损失不降则提前停止）               │
+   │  递归外推 H 步，还原趋势 ──► fitted / forecast
+   └────────────────────────────────────────────┘
+   │
+   ├─ 指标：fit_metrics(train, fitted)
+   │        metrics(test, forecast)
+   │
+   └─ 响应：series、test_actual、arima、lstm、
+            seasonal_period、stats、logs
+```
+
+AIC 只出现在 ARIMA 分支的 auto 定阶内部：它是候选阶数的评分，不是一份随时间流动的数据，所以不会作为独立阶段出现在链路或运行日志里。默认 `auto=false` 时只拟合一个固定阶数，不存在 AIC 比较，响应里的 `aic` 仅作参考；勾选「自动定阶」后才会遍历候选阶数并按 AIC 取最小。运行日志的 ARIMA 一行会同时给出选中的阶数和最终 AIC。
 
 ### 5.2 预处理
 
@@ -233,12 +277,14 @@ lstm_result = run_lstm(train, horizon=horizon, config=lstm_config)
 
 - 用户可选手动阶数 `(p, d, q)`，也可以选 `auto`；默认使用手动阶数 `(2, 1, 1)`，便于固定模型横向对比。
 - `auto` 时在 `p ∈ [0, p_max]`、`q ∈ [0, q_max]`、`d ∈ [0, d_max]` 上遍历，默认上限为 `p_max = 2`、`q_max = 2`、`d_max = 1`，按 AIC 取最优，跳过不收敛的组合。
-- 季节项本期不做，`seasonal_order` 固定关闭。
+- AIC（Akaike Information Criterion，赤池信息准则）的计算式为 `AIC = 2k - 2 ln L`：`k` 是模型估计的参数个数（含误差方差），`L` 是极大似然值。第一项惩罚复杂度，第二项奖励拟合优度，数值越小越好，只能在同一份数据上比较不同阶数。它衡量的是样本内拟合与复杂度的折中，不等价于预测精度：本项目中 `d = 2` 常常 AIC 更低，但长步长预测反而更差，所以定阶结果仍要结合预测评估指标一起看。
+- 季节项由「去趋势 + 相位均值」实现：对训练段拟合线性趋势，按相位取去趋势残差的均值得到季节轮廓，再对去季节后的序列拟合 ARIMA；预测时把季节轮廓和趋势外推加回去。
+- 没有直接使用 SARIMA 的 `seasonal_order`，因为季节周期较大时状态空间维度高，单次拟合接近 40 秒；相位均值方案在默认数据上精度相当，耗时在毫秒级。
 - 输出：
-  - `fitted`：训练段的一步向前拟合值。
-  - `forecast`：测试段长度的预测。
-  - `conf_int`：95% 置信区间上下界，对应前端阴影带。
-  - `order`、`aic`、`bic`：实际选中的阶数和信息准则。
+  - `fitted`：训练段的一步向前拟合值（已还原趋势与季节）。
+  - `forecast`：测试段长度的预测（已还原趋势与季节）。
+  - `conf_int`：95% 置信区间上下界，对应前端阴影带；季节项与趋势按点位移到区间上。
+  - `order`、`seasonal_period`、`aic`、`bic`：实际选中的阶数、季节周期和信息准则。
 
 关于 `d` 的提醒：趋势性明显的合成序列通常 `d = 1` 合适；完全平稳的正弦加噪声序列 `d = 0` 更好。`d = 2` 虽然能更好地拟合训练段，但二阶差分对末端噪声非常敏感，长步长外推时斜率误差会被放大，预测可能退化成快速发散的直线。默认数据上按 3 个种子对比，`d = 2` 的预测 MAE 明显劣于 `d = 1`，而 AIC 反而偏好 `d = 2`，因此默认把 `d_max` 限制为 1；需要时仍可在界面手动调到 2。`auto` 模式用 AIC 选择，有时会偏向更复杂的模型，因此界面上保留手动指定阶数的入口。
 
@@ -246,11 +292,11 @@ lstm_result = run_lstm(train, horizon=horizon, config=lstm_config)
 
 PyTorch 实现，不做序列生成，只做单步预测加递归外推。
 
-网络结构：
+网络结构（开启季节项时输入维度为 3）：
 
 ```
-输入 (batch, lookback, 1)
-  → LSTM(input_size=1, hidden_size=64, num_layers=2, dropout=0.1)
+输入 (batch, lookback, 1 或 3)
+  → LSTM(input_size=1 或 3, hidden_size=64, num_layers=2, dropout=0.1)
   → 取最后时刻隐状态
   → Linear(64, 1)
   → 输出 (batch, 1)
@@ -273,6 +319,7 @@ PyTorch 实现，不做序列生成，只做单步预测加递归外推。
 
 - 损失函数 MSELoss，优化器 Adam，固定 `torch.manual_seed(seed)` 保证可复现。
 - 设备优先使用 MPS（Apple Silicon），不可用时回落 CPU。
+- 开启季节项且检测到周期时，先用训练段拟合线性趋势并去掉，再为每个时刻附加 `sin(2πt/P)`、`cos(2πt/P)` 两个周期特征；预测时按未来时刻继续生成这两个特征，最后把趋势加回。这样网络既能外推趋势，也能跟随周期相位，而不是收敛到常数。
 - 推理时先把训练段最后 `lookback` 个点作为输入窗口，预测下一步，把预测值追加进窗口继续预测，直到覆盖测试段长度。
 - 输出与 ARIMA 对齐：`fitted` 为训练段逐点预测，`forecast` 为测试段递归预测，`loss_curve` 为训练/验证损失随轮次的变化，便于前端展示是否过拟合。
 
@@ -379,16 +426,17 @@ POST /api/forecast
       series: {...},
       split_index: 481,
       horizon: 120,
+      seasonal_period: 120,
       test_actual: [...],
-      arima: { order, aic, bic, fitted, forecast, conf_int, fit_metrics, metrics, elapsed_ms },
-      lstm:  { lookback, device, epochs_run, fitted, forecast, loss_curve, fit_metrics, metrics, elapsed_ms },
+      arima: { order, seasonal_period, aic, bic, fitted, forecast, conf_int, fit_metrics, metrics, elapsed_ms },
+      lstm:  { lookback, device, epochs_run, seasonal_period, fitted, forecast, loss_curve, fit_metrics, metrics, elapsed_ms },
       stats: {...},
       logs: [...],
-      total_ms: 1618.3
+      total_ms: 2002.3
     }
 ```
 
-`logs` 的每一项是 `{ stage, message, time, elapsed_ms }`，stage 依次为 generate、preprocess、split、arima、lstm、metrics、describe、done，前端按顺序渲染成运行日志卡。
+`logs` 的每一项是 `{ stage, message, time, elapsed_ms }`，stage 依次为 generate、preprocess、split、seasonal、arima、lstm、metrics、describe、done，前端按顺序渲染成运行日志卡。
 ```
 
 约定：
@@ -405,7 +453,7 @@ POST /api/forecast
 1. 采样与时长：`sample_rate`、`duration`、`start_time`、`seed`，旁边实时显示 `dt`、样本数。
 2. 基准曲线：组件列表，每条可选类型并显示对应参数字段，支持添加、删除、调整权重。
 3. 噪声与扰动：噪声类型、`variance_range`、`variance_mode`、`segments`，扰动项默认收起。
-4. 模型参数：`test_ratio`、`horizon`（留空表示用 `test_ratio` 推导）、ARIMA 的 `auto` 开关与 `(p,d,q)` 上下限、LSTM 的 `lookback`、`hidden_size`、`epochs`、`lr`。
+4. 模型参数：`test_ratio`、`horizon`（留空表示用 `test_ratio` 推导）、`seasonal` 季节项开关、ARIMA 的 `auto` 开关与 `(p,d,q)` 上下限、LSTM 的 `lookback`、`hidden_size`、`epochs`、`lr`。
 
 数值输入统一做范围校验，例如 `sample_rate` 限制在 0.01~1000，`test_ratio` 限制在 0.05~0.5，`horizon` 填值时按 5.1 的边界规则校验。
 
@@ -459,6 +507,7 @@ arima_lstm/
 │   │   ├── arima_model.py   # 定阶、拟合、预测
 │   │   ├── lstm_model.py    # 网络、训练、递归预测
 │   │   ├── metrics.py       # 指标与描述统计
+│   │   ├── seasonality.py   # 主周期检测
 │   │   └── pipeline.py      # 串联生成与两个模型
 │   ├── server/
 │   │   ├── handlers.py      # generate / forecast / defaults
@@ -503,7 +552,7 @@ arima_lstm/
 已确认决策：
 
 1. 预测步数同时支持 `test_ratio` 和 `horizon`，两者都填时 `horizon` 优先，结果回显实际切分点。
-2. ARIMA 不做季节性，界面不暴露 `seasonal_order`，本期只做非季节模型。
+2. ARIMA 与 LSTM 支持自动季节项：用频谱检测训练段主周期，ARIMA 采用去趋势加相位均值，LSTM 采用去趋势加 sin/cos 周期特征；不直接使用 `seasonal_order`，避免大周期状态空间拟合过慢。
 3. 结果支持导出 CSV 和图表 PNG，CSV 由前端从接口响应拼装，不新增后端导出接口。
 4. 图表保留 ECharts 默认的框选缩放，不做多图联动。
 

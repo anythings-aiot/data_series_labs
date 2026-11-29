@@ -58,7 +58,7 @@
         <div class="card">
           <div class="card-head">
             <h3>指标对比</h3>
-            <span class="hint">训练段 {{ result?.split_index ?? 0 }} 步 / 测试段 {{ result?.horizon ?? 0 }} 步</span>
+            <span class="hint">训练段 {{ result?.split_index ?? 0 }} 步 / 测试段 {{ result?.horizon ?? 0 }} 步{{ result?.seasonal_period ? ` / 周期 ${result.seasonal_period}` : "" }}</span>
           </div>
           <template v-if="result">
             <div class="metric-block">
@@ -210,6 +210,7 @@ const STAGE_LABELS = {
   generate: "数据",
   preprocess: "预处理",
   split: "切分",
+  seasonal: "季节",
   arima: "ARIMA",
   lstm: "LSTM",
   metrics: "指标",
@@ -484,16 +485,21 @@ function signed(value, digits = 3) {
   return num > 0 ? `+${text}` : text;
 }
 
+const seasonalNote = computed(() => {
+  const period = result.value?.seasonal_period;
+  return period ? `，季节 ${period}` : "";
+});
+
 const arimaNote = computed(() => {
   const arima = result.value?.arima;
   if (!arima) return "";
-  return arima.order ? `ARIMA${arima.order.join(",")}` : arima.error || "拟合失败";
+  return arima.order ? `ARIMA${arima.order.join(",")}${seasonalNote.value}` : arima.error || "拟合失败";
 });
 
 const lstmNote = computed(() => {
   const lstm = result.value?.lstm;
   if (!lstm) return "";
-  return `${lstm.epochs_run} 轮 / 窗口 ${lstm.lookback}`;
+  return `${lstm.epochs_run} 轮 / 窗口 ${lstm.lookback}${seasonalNote.value}`;
 });
 
 const fitRows = computed(() => {

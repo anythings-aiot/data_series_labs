@@ -5,6 +5,7 @@ import numpy as np
 from .config import NoiseConfig
 
 NOISE_SPECS: dict[str, dict] = {
+    "none": {"label": "无噪声", "params": []},
     "gaussian": {"label": "高斯白噪声", "params": []},
     "uniform": {"label": "均匀分布", "params": []},
     "student_t": {
@@ -37,8 +38,10 @@ def build_sigma(t: np.ndarray, noise: NoiseConfig, rng: np.random.Generator) -> 
 
 
 def generate_noise(t: np.ndarray, noise: NoiseConfig, rng: np.random.Generator) -> np.ndarray:
-    sigma = build_sigma(t, noise, rng)
     n = len(t)
+    if noise.type == "none":
+        return np.zeros(n, dtype=float)
+    sigma = build_sigma(t, noise, rng)
     if noise.type == "gaussian":
         return rng.normal(0.0, sigma)
     if noise.type == "uniform":

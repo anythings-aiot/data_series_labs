@@ -4,7 +4,7 @@ async function request(url, options = {}) {
   try {
     data = await response.json();
   } catch {
-    data = { error: { message: `响应不是合法 JSON（HTTP ${response.status}）` } };
+    throw new Error(`响应不是合法 JSON（HTTP ${response.status}）`);
   }
   if (!response.ok) {
     throw new Error(data?.error?.message || `请求失败（HTTP ${response.status}）`);
