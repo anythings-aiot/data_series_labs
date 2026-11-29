@@ -40,9 +40,13 @@ def run_forecast(series: dict, forecast: ForecastConfig, source_note: str) -> di
         raise ValueError(f"训练段过短: 总样本 {count}，预测步数 {horizon}")
     train = clean[:split]
     test = clean[split:]
+    extra_horizon = max(0, int(forecast.extra_horizon))
+    steps = len(test) + extra_horizon
     lookback = min(forecast.lstm.lookback, max(2, len(train) - 4))
     lstm_config = forecast.lstm if lookback == forecast.lstm.lookback else replace(forecast.lstm, lookback=lookback)
     split_note = f"切分完成：训练 {len(train)}，测试 {len(test)}"
+    if extra_horizon:
+        split_note += f"，纯预测外推 {extra_horizon} 步"
     if lookback != forecast.lstm.lookback:
         split_note += f"，滑动窗口收缩为 {lookback}"
     add_step(logs, "split", split_note, 0.0)
@@ -56,7 +60,7 @@ def run_forecast(series: dict, forecast: ForecastConfig, source_note: str) -> di
         seasonal_message = "未检测到显著周期，使用非季节模型"
     add_step(logs, "seasonal", seasonal_message, elapsed_ms(started))
 
-    arima_result = fit_arima(train, len(test), forecast.arima, period)
+    arima_result = fit_arima(train, steps, forecast.arima, period)
     if arima_result.get("order"):
         mode = "自动定阶" if forecast.arima.auto else "手动阶数"
         seasonal_note = f"，季节周期 {period:g}" if period else ""
@@ -68,7 +72,7 @@ def run_forecast(series: dict, forecast: ForecastConfig, source_note: str) -> di
         arima_message = f"ARIMA 拟合失败：{arima_result.get('error')}"
     add_step(logs, "arima", arima_message, arima_result.get("elapsed_ms", 0.0))
 
-    lstm_result = fit_lstm(train, len(test), lstm_config, period)
+    lstm_result = fit_lstm(train, steps, lstm_config, period)
     if lstm_result.get("error"):
         lstm_message = f"LSTM 训练失败：{lstm_result['error']}"
     else:
@@ -85,9 +89,9 @@ def run_forecast(series: dict, forecast: ForecastConfig, source_note: str) -> di
     if lstm_result.get("fitted"):
         lstm_result["fit_metrics"] = forecast_metrics(train, lstm_result["fitted"])
     if arima_result.get("forecast") and arima_result["forecast"][0] is not None:
-        arima_result["metrics"] = forecast_metrics(test, arima_result["forecast"])
+        arima_result["metrics"] = forecast_metrics(test, arima_result["forecast"][: len(test)])
     if lstm_result.get("forecast") and lstm_result["forecast"][0] is not None:
-        lstm_result["metrics"] = forecast_metrics(test, lstm_result["forecast"])
+        lstm_result["metrics"] = forecast_metrics(test, lstm_result["forecast"][: len(test)])
     add_step(
         logs,
         "metrics",
@@ -106,6 +110,8 @@ def run_forecast(series: dict, forecast: ForecastConfig, source_note: str) -> di
         "series": series,
         "split_index": split,
         "horizon": len(test),
+        "extra_horizon": extra_horizon,
+        "total_horizon": steps,
         "seasonal_period": period,
         "test_actual": [round(float(v), 6) for v in test],
         "stats": stats,

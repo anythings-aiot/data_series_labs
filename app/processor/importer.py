@@ -62,6 +62,7 @@ def build_imported_series(payload: dict[str, Any]) -> dict:
             "count": len(t),
             "time_label": str(payload.get("time_label") or "").strip(),
             "value_label": str(payload.get("value_label") or "").strip(),
+            "series_name": str(payload.get("series_name") or "").strip() or "实测值",
             "valid": valid,
             "missing": len(y) - valid,
         },

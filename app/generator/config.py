@@ -182,6 +182,7 @@ class LSTMConfig:
 class ForecastConfig:
     test_ratio: float = 0.2
     horizon: int | None = None
+    extra_horizon: int = 0
     seasonal: bool = True
     arima: ARIMAConfig = field(default_factory=ARIMAConfig)
     lstm: LSTMConfig = field(default_factory=LSTMConfig)
@@ -193,6 +194,7 @@ class ForecastConfig:
         return cls(
             test_ratio=_as_float(data.get("test_ratio"), 0.2),
             horizon=horizon,
+            extra_horizon=_as_int(data.get("extra_horizon"), 0),
             seasonal=_as_bool(data.get("seasonal"), True),
             arima=ARIMAConfig.from_dict(data.get("arima") or {}),
             lstm=LSTMConfig.from_dict(data.get("lstm") or {}),

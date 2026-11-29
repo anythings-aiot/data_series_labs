@@ -125,6 +125,10 @@
           预测步数（留空按比例）
           <input type="number" min="5" step="10" :value="form.forecast.horizon ?? ''" @input="setHorizon" />
         </label>
+        <label>
+          纯预测步数（测试集之外）
+          <input type="number" min="0" max="2000" step="10" v-model.number="form.forecast.extra_horizon" />
+        </label>
       </div>
       <label class="check">
         <input type="checkbox" v-model="form.forecast.seasonal" />

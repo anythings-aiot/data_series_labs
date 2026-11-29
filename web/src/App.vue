@@ -86,11 +86,11 @@
         <div class="card">
           <div class="card-head">
             <h3>指标对比</h3>
-            <span class="hint">训练段 {{ result?.split_index ?? 0 }} 步 / 测试段 {{ result?.horizon ?? 0 }} 步{{ result?.seasonal_period ? ` / 周期 ${result.seasonal_period}` : "" }}</span>
+            <span class="hint">训练段 {{ result?.split_index ?? 0 }} 步 / 测试段 {{ result?.horizon ?? 0 }} 步{{ result?.extra_horizon ? ` / 外推 ${result.extra_horizon} 步` : "" }}{{ result?.seasonal_period ? ` / 周期 ${result.seasonal_period}` : "" }}</span>
           </div>
           <template v-if="result">
             <div class="metric-block">
-              <h4>拟合评估 <span class="hint">训练段：一步向前拟合值 vs 实测值</span></h4>
+              <h4>拟合评估 <span class="hint">训练段：一步向前拟合值 vs {{ seriesName }}</span></h4>
               <table>
                 <thead>
                   <tr>
@@ -115,7 +115,7 @@
               </table>
             </div>
             <div class="metric-block">
-              <h4>预测评估 <span class="hint">测试段：预测值 vs 实测值</span></h4>
+              <h4>预测评估 <span class="hint">测试段：预测值 vs {{ seriesName }}</span></h4>
               <table>
                 <thead>
                   <tr>
@@ -147,8 +147,8 @@
 
         <div class="card">
           <div class="card-head">
-            <h3>预测与实测差异</h3>
-            <span class="hint">测试段 {{ diffRows.length }} 步，误差 = 预测 − 实测</span>
+            <h3>预测与{{ seriesName }}差异</h3>
+            <span class="hint">测试段 {{ diffRows.length }} 步，误差 = 预测 − {{ seriesName }}</span>
           </div>
           <div v-if="diffRows.length" class="diff-table">
             <table>
@@ -156,7 +156,7 @@
                 <tr>
                   <th>步</th>
                   <th>t</th>
-                  <th>实测</th>
+                  <th>{{ seriesName }}</th>
                   <th>ARIMA 预测</th>
                   <th>ARIMA 误差</th>
                   <th>LSTM 预测</th>
@@ -263,6 +263,24 @@ function fmt(value, digits = 3) {
   return String(value);
 }
 
+function futureLabels(s, extra) {
+  if (!extra) return [];
+  const meta = s.meta || {};
+  const dt = Number(meta.dt);
+  const last = Number(s.t[s.t.length - 1]);
+  const labels = [];
+  if (meta.source !== "csv" && Number.isFinite(last) && Number.isFinite(dt) && dt > 0) {
+    for (let step = 1; step <= extra; step += 1) {
+      labels.push(String(Number((last + dt * step).toFixed(6))));
+    }
+  } else {
+    for (let step = 1; step <= extra; step += 1) {
+      labels.push(`未来${step}`);
+    }
+  }
+  return labels;
+}
+
 async function loadDefaults() {
   const data = await fetchDefaults();
   form.generator = data.generator;
@@ -311,7 +329,8 @@ async function runForecast() {
     stats.value = data.stats;
     result.value = data;
     logs.value = data.logs || [];
-    setStatus(`预测完成，测试段 ${data.horizon} 步`, "ok");
+    const extraText = data.extra_horizon ? `，外推 ${data.extra_horizon} 步` : "";
+    setStatus(`预测完成，测试段 ${data.horizon} 步${extraText}`, "ok");
   } catch (error) {
     setStatus(error.message, "error");
   } finally {
@@ -371,12 +390,15 @@ function exportCsv() {
   const s = series.value;
   const r = result.value;
   const split = r ? r.split_index : -1;
+  const extra = r ? Math.max(0, Number(r.extra_horizon) || 0) : 0;
+  const future = futureLabels(s, extra);
+  const total = s.t.length + extra;
   const pick = (arr, index) => (arr && index >= 0 && index < arr.length && arr[index] != null ? arr[index] : "");
   const lines = [["t", "y", "baseline", "arima_forecast", "arima_lower", "arima_upper", "lstm_forecast"].join(",")];
-  for (let i = 0; i < s.t.length; i += 1) {
+  for (let i = 0; i < total; i += 1) {
     const offset = i - split;
     const row = [
-      s.t[i],
+      i < s.t.length ? s.t[i] : future[i - s.t.length],
       pick(s.y, i),
       pick(s.baseline, i),
       pick(r?.arima?.forecast, offset),
@@ -401,6 +423,7 @@ const overviewOption = computed(() => {
   const labels = s.t.map((value) => String(value));
   const hasBaseline = Array.isArray(s.baseline) && s.baseline.some((value) => value != null);
   const axisName = s.meta?.source === "csv" ? s.meta.time_label || "时间" : "t / s";
+  const actualName = s.meta?.series_name || "实测值";
   const markLine = result.value
     ? {
         silent: true,
@@ -410,14 +433,24 @@ const overviewOption = computed(() => {
         data: [{ xAxis: result.value.split_index }],
       }
     : undefined;
-  const seriesList = [{ name: "实测值", type: "line", data: s.y, symbol: "none", lineStyle: { width: 1.2 }, markLine }];
+  const seriesList = [
+    {
+      name: actualName,
+      type: "line",
+      data: s.y,
+      symbol: "circle",
+      symbolSize: 4,
+      lineStyle: { width: 1.2 },
+      markLine,
+    },
+  ];
   if (hasBaseline) {
     seriesList.push({ name: "基准曲线", type: "line", data: s.baseline, symbol: "none", lineStyle: { width: 1, type: "dashed" } });
   }
   return {
     color: ["#2b6cb0", "#9aa5b1"],
     tooltip: { trigger: "axis" },
-    legend: { data: hasBaseline ? ["实测值", "基准曲线"] : ["实测值"], top: 0 },
+    legend: { data: hasBaseline ? [actualName, "基准曲线"] : [actualName], top: 0 },
     grid: { left: 56, right: 24, top: 36, bottom: 52 },
     xAxis: {
       type: "category",
@@ -441,25 +474,28 @@ const forecastOption = computed(() => {
   if (!s || !r) return null;
   const count = s.t.length;
   const split = r.split_index;
-  const labels = s.t.map((value) => String(value));
+  const extra = Math.max(0, Number(r.extra_horizon) || 0);
+  const totalCount = count + extra;
+  const labels = [...s.t.map((value) => String(value)), ...futureLabels(s, extra)];
   const axisName = s.meta?.source === "csv" ? s.meta.time_label || "时间" : "t / s";
+  const actualName = s.meta?.series_name || "实测值";
 
   const padAt = (values, offset) => {
-    const out = new Array(count).fill(null);
+    const out = new Array(totalCount).fill(null);
     (values || []).forEach((value, index) => {
       const position = offset + index;
-      if (position >= 0 && position < count) out[position] = value;
+      if (position >= 0 && position < totalCount) out[position] = value;
     });
     return out;
   };
 
-  const lower = new Array(count).fill(null);
-  const band = new Array(count).fill(null);
+  const lower = new Array(totalCount).fill(null);
+  const band = new Array(totalCount).fill(null);
   const ci = r.arima?.conf_int || {};
   (ci.lower || []).forEach((value, index) => {
     const position = split + index;
     const upper = ci.upper?.[index];
-    if (position < count && value != null && upper != null) {
+    if (position < totalCount && value != null && upper != null) {
       lower[position] = value;
       band[position] = Number((upper - value).toFixed(6));
     }
@@ -468,7 +504,7 @@ const forecastOption = computed(() => {
   return {
     color: ["#9aa5b1", "#e8a33d", "#d96c3f", "#2f855a", "#2b6cb0"],
     tooltip: { trigger: "axis" },
-    legend: { top: 0, data: ["实测值", "ARIMA 拟合", "LSTM 拟合", "ARIMA 预测", "LSTM 预测"] },
+    legend: { top: 0, data: [actualName, "ARIMA 拟合", "LSTM 拟合", "ARIMA 预测", "LSTM 预测"] },
     grid: { left: 56, right: 30, top: 40, bottom: 52 },
     xAxis: {
       type: "category",
@@ -506,10 +542,11 @@ const forecastOption = computed(() => {
         legendHoverLink: false,
       },
       {
-        name: "实测值",
+        name: actualName,
         type: "line",
         data: s.y,
-        symbol: "none",
+        symbol: "circle",
+        symbolSize: 4,
         lineStyle: { width: 1.2 },
         markLine: {
           silent: true,
@@ -550,6 +587,8 @@ function signed(value, digits = 3) {
   const text = Math.abs(num) >= 1000 ? num.toFixed(1) : num.toFixed(digits);
   return num > 0 ? `+${text}` : text;
 }
+
+const seriesName = computed(() => series.value?.meta?.series_name || "实测值");
 
 const seasonalNote = computed(() => {
   const period = result.value?.seasonal_period;

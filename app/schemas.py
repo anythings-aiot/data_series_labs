@@ -98,6 +98,7 @@ def validate_forecast_count(count: int, cfg: ForecastConfig) -> None:
 
     if cfg.horizon is not None:
         _require(cfg.horizon >= 2, "horizon", "预测步数至少为 2")
+    _require(0 <= cfg.extra_horizon <= 2000, "extra_horizon", "纯预测步数需在 0 到 2000 之间")
 
     horizon = min(resolve_horizon(cfg, count), max(2, count - MIN_TRAIN))
     split = count - horizon

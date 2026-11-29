@@ -28,6 +28,14 @@
           </select>
         </label>
       </div>
+      <label class="series-name">
+        数据序列名称
+        <input v-model="seriesName" type="text" placeholder="实测值（默认）" />
+      </label>
+      <label class="check reverse-check">
+        <input v-model="reverse" type="checkbox" />
+        倒序排列（导入后反转行顺序）
+      </label>
       <p class="hint" :class="{ error: blocking }">{{ summary }}</p>
     </template>
   </section>
@@ -47,6 +55,8 @@ const body = ref([]);
 const columns = ref([]);
 const timeIndex = ref(0);
 const valueIndex = ref(0);
+const seriesName = ref("实测值");
+const reverse = ref(false);
 const valid = ref(0);
 const missing = ref(0);
 const error = ref("");
@@ -139,12 +149,15 @@ async function onFile(event) {
 
 function payload() {
   if (!ready.value) return null;
-  return buildSeriesPayload(body.value, header.value, timeIndex.value, valueIndex.value);
+  const rows = reverse.value ? [...body.value].reverse() : body.value;
+  return buildSeriesPayload(rows, header.value, timeIndex.value, valueIndex.value, seriesName.value);
 }
 
 function reset() {
   fileName.value = "";
   error.value = "";
+  seriesName.value = "实测值";
+  reverse.value = false;
   resetData();
   emitChange();
 }
@@ -159,6 +172,14 @@ defineExpose({ payload, reset });
 
 .column-select {
   margin-top: 12px;
+}
+
+.series-name {
+  margin-top: 12px;
+}
+
+.reverse-check {
+  margin-top: 10px;
 }
 
 .hint.error {
