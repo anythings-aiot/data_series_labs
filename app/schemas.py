@@ -9,6 +9,10 @@ from .generator.noise import NOISE_SPECS
 from .generator.sampler import sample_count
 from .processor.pipeline import resolve_horizon
 
+MIN_SAMPLES = 20
+MIN_TRAIN = 8
+MAX_SAMPLES = 20000
+
 
 class ConfigError(Exception):
     def __init__(self, field: str, message: str):
@@ -68,7 +72,11 @@ def validate_generator(cfg: GeneratorConfig) -> None:
 
 
 def validate_forecast(generator: GeneratorConfig, cfg: ForecastConfig) -> None:
-    count = sample_count(generator)
+    validate_forecast_count(sample_count(generator), cfg)
+
+
+def validate_forecast_count(count: int, cfg: ForecastConfig) -> None:
+    _require(MIN_SAMPLES <= count <= MAX_SAMPLES, "count", f"样本数需在 {MIN_SAMPLES} 到 {MAX_SAMPLES} 之间，当前为 {count} 个")
     _require(0.05 <= cfg.test_ratio <= 0.5, "test_ratio", "测试集比例需在 0.05 到 0.5 之间")
 
     arima = cfg.arima
@@ -89,12 +97,11 @@ def validate_forecast(generator: GeneratorConfig, cfg: ForecastConfig) -> None:
     _require(0.5 <= lstm.train_ratio <= 0.95, "lstm.train_ratio", "训练比例需在 0.5 到 0.95 之间")
 
     if cfg.horizon is not None:
-        _require(5 <= cfg.horizon <= count - 30, "horizon", f"预测步数需在 5 到 {count - 30} 之间")
-        _require(cfg.horizon >= lstm.lookback + 1, "horizon", f"预测步数需大于滑动窗口 {lstm.lookback}")
+        _require(cfg.horizon >= 2, "horizon", "预测步数至少为 2")
 
-    horizon = resolve_horizon(cfg, count)
+    horizon = min(resolve_horizon(cfg, count), max(2, count - MIN_TRAIN))
     split = count - horizon
-    _require(split >= max(30, lstm.lookback + 5), "horizon", f"训练段过短：总样本 {count}，预测步数 {horizon}")
+    _require(split >= MIN_TRAIN, "horizon", f"训练段过短：总样本 {count}，预测步数 {horizon}")
 
 
 def default_payload() -> dict[str, Any]:

@@ -1,5 +1,6 @@
 <template>
   <aside class="panel">
+    <template v-if="mode === 'generator'">
     <section class="card">
       <h2>采样与时长</h2>
       <div class="field-grid">
@@ -111,6 +112,7 @@
         </label>
       </div>
     </section>
+    </template>
 
     <section class="card">
       <h2>预测设置</h2>
@@ -167,6 +169,7 @@ import { computed } from "vue";
 const props = defineProps({
   form: { type: Object, required: true },
   specs: { type: Object, required: true },
+  mode: { type: String, default: "generator" },
 });
 
 const dtText = computed(() => {

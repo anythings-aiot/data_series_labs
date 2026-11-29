@@ -3,14 +3,16 @@
     <header class="topbar">
       <div class="brand">
         <h1>时序预测实验台</h1>
-        <p class="subtitle">合成数据发生器 + ARIMA / LSTM 对比</p>
+        <p class="subtitle">合成数据或 CSV 导入 + ARIMA / LSTM 对比</p>
       </div>
       <div class="actions">
-        <button :disabled="busy || !ready" @click="runGenerate">生成数据</button>
-        <button class="primary" :disabled="busy || !ready" @click="runForecast">
+        <button :disabled="busy || !canRun" @click="runGenerate">
+          {{ source === "csv" ? "载入数据" : "生成数据" }}
+        </button>
+        <button class="primary" :disabled="busy || !canRun" @click="runForecast">
           {{ busy ? "计算中…" : "运行预测" }}
         </button>
-        <button :disabled="busy || !ready" @click="resetAll">恢复默认</button>
+        <button :disabled="busy" @click="resetAll">恢复默认</button>
         <button :disabled="!series" @click="exportCsv">导出 CSV</button>
       </div>
     </header>
@@ -18,16 +20,42 @@
     <p v-if="status.text" class="status" :class="status.type">{{ status.text }}</p>
 
     <main v-if="ready" class="layout">
-      <ParamForm :form="form" :specs="specs" />
+      <div class="panel">
+        <section class="card">
+          <h2>数据来源</h2>
+          <div class="segmented">
+            <button
+              type="button"
+              :class="{ active: source === 'generator' }"
+              :disabled="busy"
+              @click="setSource('generator')"
+            >
+              合成数据
+            </button>
+            <button
+              type="button"
+              :class="{ active: source === 'csv' }"
+              :disabled="busy"
+              @click="setSource('csv')"
+            >
+              导入 CSV
+            </button>
+          </div>
+        </section>
+        <CsvImport v-if="source === 'csv'" ref="csvImport" @change="onCsvChange" />
+        <ParamForm :form="form" :specs="specs" :mode="source" />
+      </div>
 
       <section class="results">
         <div class="card chart-card">
           <div class="card-head">
-            <h3>原始序列与基准曲线</h3>
+            <h3>{{ source === "csv" ? "导入序列" : "原始序列与基准曲线" }}</h3>
             <button class="ghost" :disabled="!overviewOption" @click="downloadChart('overview')">导出图片</button>
           </div>
           <EChart v-if="overviewOption" ref="overviewChart" :option="overviewOption" height="300px" />
-          <p v-else class="empty">点击「生成数据」查看曲线</p>
+          <p v-else class="empty">
+            {{ source === "csv" ? "选择 CSV 文件并点击「载入数据」查看曲线" : "点击「生成数据」查看曲线" }}
+          </p>
         </div>
 
         <div class="card chart-card">
@@ -182,6 +210,7 @@
 
 <script setup>
 import { computed, onMounted, reactive, ref } from "vue";
+import CsvImport from "./components/CsvImport.vue";
 import EChart from "./components/EChart.vue";
 import ParamForm from "./components/ParamForm.vue";
 import { fetchDefaults, postForecast, postGenerate } from "./api";
@@ -194,12 +223,16 @@ const result = ref(null);
 const busy = ref(false);
 const status = reactive({ text: "", type: "info" });
 const logs = ref([]);
+const source = ref("generator");
+const csvMeta = ref(null);
+const csvImport = ref(null);
 
 const overviewChart = ref(null);
 const forecastChart = ref(null);
 const lossChart = ref(null);
 
 const ready = computed(() => Boolean(form.generator && form.forecast));
+const canRun = computed(() => ready.value && (source.value === "generator" || Boolean(csvMeta.value?.ready)));
 
 function setStatus(text, type = "info") {
   status.text = text;
@@ -246,16 +279,19 @@ onMounted(async () => {
 });
 
 async function runGenerate() {
-  if (!ready.value || busy.value) return;
+  if (!canRun.value || busy.value) return;
   busy.value = true;
-  setStatus("正在生成数据…");
+  setStatus(source.value === "csv" ? "正在载入 CSV 数据…" : "正在生成数据…");
   try {
-    const data = await postGenerate({ generator: form.generator });
+    const payload = source.value === "csv" ? csvImport.value?.payload() : { generator: form.generator };
+    if (!payload) throw new Error("请先选择 CSV 文件并指定时间轴与数据字段");
+    const data = await postGenerate(payload);
     series.value = data.series;
     stats.value = data.stats;
     result.value = null;
     logs.value = data.logs || [];
-    setStatus(`已生成 ${data.series.meta.count} 个样本`, "ok");
+    const verb = source.value === "csv" ? "已载入" : "已生成";
+    setStatus(`${verb} ${data.series.meta.count} 个样本`, "ok");
   } catch (error) {
     setStatus(error.message, "error");
   } finally {
@@ -264,11 +300,13 @@ async function runGenerate() {
 }
 
 async function runForecast() {
-  if (!ready.value || busy.value) return;
+  if (!canRun.value || busy.value) return;
   busy.value = true;
   setStatus("正在训练 ARIMA 与 LSTM，通常需要数秒…");
   try {
-    const data = await postForecast({ generator: form.generator, forecast: form.forecast });
+    const payload = source.value === "csv" ? csvImport.value?.payload() : { generator: form.generator };
+    if (!payload) throw new Error("请先选择 CSV 文件并指定时间轴与数据字段");
+    const data = await postForecast({ ...payload, forecast: form.forecast });
     series.value = data.series;
     stats.value = data.stats;
     result.value = data;
@@ -281,10 +319,34 @@ async function runForecast() {
   }
 }
 
+function setSource(mode) {
+  if (busy.value || source.value === mode) return;
+  if (source.value === "csv") csvImport.value?.reset();
+  source.value = mode;
+  csvMeta.value = null;
+  series.value = null;
+  stats.value = null;
+  result.value = null;
+  logs.value = [];
+  setStatus(mode === "csv" ? "请选择 CSV 文件并指定时间轴与数据字段" : "已切换到合成数据");
+}
+
+function onCsvChange(meta) {
+  csvMeta.value = meta;
+  if (meta.error) {
+    setStatus(meta.error, "error");
+  } else if (meta.ready) {
+    setStatus(`已读取 ${meta.count} 行，请点击「载入数据」预览`, "ok");
+  }
+}
+
 async function resetAll() {
   if (busy.value) return;
   try {
     await loadDefaults();
+    csvImport.value?.reset();
+    csvMeta.value = null;
+    source.value = "generator";
     series.value = null;
     stats.value = null;
     result.value = null;
@@ -337,6 +399,8 @@ const overviewOption = computed(() => {
   const s = series.value;
   if (!s) return null;
   const labels = s.t.map((value) => String(value));
+  const hasBaseline = Array.isArray(s.baseline) && s.baseline.some((value) => value != null);
+  const axisName = s.meta?.source === "csv" ? s.meta.time_label || "时间" : "t / s";
   const markLine = result.value
     ? {
         silent: true,
@@ -346,16 +410,20 @@ const overviewOption = computed(() => {
         data: [{ xAxis: result.value.split_index }],
       }
     : undefined;
+  const seriesList = [{ name: "实测值", type: "line", data: s.y, symbol: "none", lineStyle: { width: 1.2 }, markLine }];
+  if (hasBaseline) {
+    seriesList.push({ name: "基准曲线", type: "line", data: s.baseline, symbol: "none", lineStyle: { width: 1, type: "dashed" } });
+  }
   return {
     color: ["#2b6cb0", "#9aa5b1"],
     tooltip: { trigger: "axis" },
-    legend: { data: ["实测值", "基准曲线"], top: 0 },
+    legend: { data: hasBaseline ? ["实测值", "基准曲线"] : ["实测值"], top: 0 },
     grid: { left: 56, right: 24, top: 36, bottom: 52 },
     xAxis: {
       type: "category",
       data: labels,
       boundaryGap: false,
-      name: "t / s",
+      name: axisName,
       axisLabel: { interval: Math.max(0, Math.floor(labels.length / 10)) },
     },
     yAxis: { type: "value", scale: true },
@@ -363,10 +431,7 @@ const overviewOption = computed(() => {
       { type: "inside" },
       { type: "slider", height: 18, bottom: 8 },
     ],
-    series: [
-      { name: "实测值", type: "line", data: s.y, symbol: "none", lineStyle: { width: 1.2 }, markLine },
-      { name: "基准曲线", type: "line", data: s.baseline, symbol: "none", lineStyle: { width: 1, type: "dashed" } },
-    ],
+    series: seriesList,
   };
 });
 
@@ -377,6 +442,7 @@ const forecastOption = computed(() => {
   const count = s.t.length;
   const split = r.split_index;
   const labels = s.t.map((value) => String(value));
+  const axisName = s.meta?.source === "csv" ? s.meta.time_label || "时间" : "t / s";
 
   const padAt = (values, offset) => {
     const out = new Array(count).fill(null);
@@ -408,7 +474,7 @@ const forecastOption = computed(() => {
       type: "category",
       data: labels,
       boundaryGap: false,
-      name: "t / s",
+      name: axisName,
       axisLabel: { interval: Math.max(0, Math.floor(labels.length / 10)) },
     },
     yAxis: { type: "value", scale: true },
@@ -632,6 +698,32 @@ const statRows = computed(() => {
   grid-template-columns: 360px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.segmented button {
+  padding: 7px 8px;
+  background: #fbfcfd;
+}
+
+.segmented button.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .results {

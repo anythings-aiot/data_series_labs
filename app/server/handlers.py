@@ -10,11 +10,18 @@ import tornado.web
 
 from ..generator.config import ForecastConfig, GeneratorConfig
 from ..generator.sampler import generate_series
+from ..processor.importer import SeriesError, build_imported_series, describe_source
 from ..processor.metrics import describe_series
 from ..processor.pipeline import run_forecast
 from ..processor.preprocess import clean_series
 from ..processor.runlog import add_step, elapsed_ms
-from ..schemas import ConfigError, default_payload, validate_forecast, validate_generator
+from ..schemas import (
+    ConfigError,
+    default_payload,
+    validate_forecast,
+    validate_forecast_count,
+    validate_generator,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,27 +72,40 @@ class DefaultsHandler(ApiHandler):
         self.write_json(default_payload())
 
 
+def _generator_note(series: dict) -> str:
+    meta = series["meta"]
+    return (
+        f"生成序列 {meta['count']} 个点"
+        f"（{meta['sample_rate']} Hz，{meta['duration']:g} 秒，seed {meta['seed']}）"
+    )
+
+
+def _is_csv(body: dict) -> bool:
+    return str(body.get("source") or "").lower() == "csv"
+
+
 class GenerateHandler(ApiHandler):
     async def post(self) -> None:
         try:
             body = self.read_json()
-            raw = body.get("generator") if "generator" in body else body
-            config = GeneratorConfig.from_dict(raw or {})
-            validate_generator(config)
             logs: list[dict] = []
-            started = time.perf_counter()
-            series = await self.run_calc(lambda: generate_series(config))
-            meta = series["meta"]
-            add_step(
-                logs,
-                "generate",
-                f"生成序列 {meta['count']} 个点（{meta['sample_rate']} Hz，{meta['duration']:g} 秒，seed {meta['seed']}）",
-                elapsed_ms(started),
-            )
+            if _is_csv(body):
+                series = build_imported_series(body.get("series") or {})
+                add_step(logs, "generate", describe_source(series), 0.0)
+            else:
+                raw = body.get("generator") if "generator" in body else body
+                config = GeneratorConfig.from_dict(raw or {})
+                validate_generator(config)
+                started = time.perf_counter()
+                series = await self.run_calc(lambda: generate_series(config))
+                add_step(logs, "generate", _generator_note(series), elapsed_ms(started))
             started = time.perf_counter()
             clean, missing = clean_series(series["y"])
             stats = describe_series(clean, missing)
             add_step(logs, "describe", f"描述统计完成，缺失 {missing} 个点", elapsed_ms(started))
+        except SeriesError as exc:
+            self.write_json({"error": {"field": "series", "message": str(exc)}}, 400)
+            return
         except Exception as exc:
             self.fail(exc)
             return
@@ -96,11 +116,18 @@ class ForecastHandler(ApiHandler):
     async def post(self) -> None:
         try:
             body = self.read_json()
-            generator = GeneratorConfig.from_dict(body.get("generator") or body)
             forecast = ForecastConfig.from_dict(body.get("forecast") or {})
-            validate_generator(generator)
-            validate_forecast(generator, forecast)
-            result = await self.run_calc(lambda: run_forecast(generator, forecast))
+            if _is_csv(body):
+                series = build_imported_series(body.get("series") or {})
+                validate_forecast_count(len(series["y"]), forecast)
+                source_note = describe_source(series)
+            else:
+                generator = GeneratorConfig.from_dict(body.get("generator") or body)
+                validate_generator(generator)
+                validate_forecast(generator, forecast)
+                series = await self.run_calc(lambda: generate_series(generator))
+                source_note = _generator_note(series)
+            result = await self.run_calc(lambda: run_forecast(series, forecast, source_note))
         except Exception as exc:
             self.fail(exc)
             return
