@@ -54,7 +54,7 @@ def _to_list(values: np.ndarray) -> list[float | None]:
     return [round(float(v), 6) if np.isfinite(v) else None for v in values]
 
 
-def fit_lstm(train: np.ndarray, horizon: int, cfg: LSTMConfig, period: int | None = None) -> dict:
+def fit_lstm(train: np.ndarray, horizon: int, cfg: LSTMConfig, period: float | None = None) -> dict:
     started = time.perf_counter()
     lookback = max(2, int(cfg.lookback))
     epochs = max(1, int(cfg.epochs))
