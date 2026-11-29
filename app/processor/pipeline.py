@@ -52,7 +52,7 @@ def run_forecast(generator: GeneratorConfig, forecast: ForecastConfig) -> dict:
     started = time.perf_counter()
     period = detect_period(train) if forecast.seasonal else None
     if period:
-        seasonal_message = f"检测到主周期 {period}，ARIMA 使用季节项，LSTM 加入周期特征"
+        seasonal_message = f"检测到主周期 {period:g}，ARIMA 使用季节项，LSTM 加入周期特征"
     else:
         seasonal_message = "未检测到显著周期，使用非季节模型"
     add_step(logs, "seasonal", seasonal_message, elapsed_ms(started))
@@ -60,7 +60,7 @@ def run_forecast(generator: GeneratorConfig, forecast: ForecastConfig) -> dict:
     arima_result = fit_arima(train, len(test), forecast.arima, period)
     if arima_result.get("order"):
         mode = "自动定阶" if forecast.arima.auto else "手动阶数"
-        seasonal_note = f"，季节周期 {period}" if period else ""
+        seasonal_note = f"，季节周期 {period:g}" if period else ""
         arima_message = (
             f"ARIMA {mode}完成，选中 {tuple(arima_result['order'])}{seasonal_note}，"
             f"AIC {arima_result['aic']:.2f}"

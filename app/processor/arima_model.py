@@ -9,6 +9,7 @@ from statsmodels.tsa.arima.model import ARIMA
 
 from ..generator.config import ARIMAConfig
 from .metrics import empty_metrics
+from .seasonality import fit_harmonics, harmonic_design
 
 logger = logging.getLogger(__name__)
 
@@ -28,27 +29,17 @@ def _candidate_orders(cfg: ARIMAConfig) -> list[tuple[int, int, int]]:
     ]
 
 
-def _seasonal_decompose(series: np.ndarray, period: int):
-    """去掉线性趋势，再按相位取均值得到季节轮廓。"""
-    indices = np.arange(len(series), dtype=float)
-    trend_coef = np.polyfit(indices, series, 1)
-    detrended = series - np.polyval(trend_coef, indices)
-    phases = np.arange(len(series)) % period
-    profile = np.array([detrended[phases == phase].mean() for phase in range(period)])
-    return trend_coef, profile, phases, detrended - profile[phases]
-
-
-def fit_arima(train: np.ndarray, horizon: int, cfg: ARIMAConfig, period: int | None = None) -> dict:
+def fit_arima(train: np.ndarray, horizon: int, cfg: ARIMAConfig, period: float | None = None) -> dict:
     started = time.perf_counter()
     series = np.asarray(train, dtype=float)
     orders = _candidate_orders(cfg)
-    trend_coef = None
-    profile = None
-    phases = None
+    seasonal_coef = None
     work = series
     if period:
-        period = int(period)
-        trend_coef, profile, phases, work = _seasonal_decompose(series, period)
+        period = float(period)
+        indices = np.arange(len(series), dtype=float)
+        seasonal_coef = fit_harmonics(series, period)
+        work = series - harmonic_design(indices, period) @ seasonal_coef
 
     best_result = None
     best_order = None
@@ -94,11 +85,11 @@ def fit_arima(train: np.ndarray, horizon: int, cfg: ARIMAConfig, period: int | N
         upper = np.full(horizon, np.nan)
 
     fitted = np.asarray(best_result.fittedvalues, dtype=float)
-    if period:
+    if seasonal_coef is not None:
         indices = np.arange(len(series), dtype=float)
         future = np.arange(len(series), len(series) + horizon, dtype=float)
-        fitted = fitted + profile[phases] + np.polyval(trend_coef, indices)
-        offset = profile[future.astype(int) % period] + np.polyval(trend_coef, future)
+        fitted = fitted + harmonic_design(indices, period) @ seasonal_coef
+        offset = harmonic_design(future, period) @ seasonal_coef
         mean = mean + offset
         lower = lower + offset
         upper = upper + offset

@@ -36,7 +36,7 @@ def _pick_device() -> torch.device:
     return torch.device("cpu")
 
 
-def _seasonal_features(indices: np.ndarray, period: int) -> np.ndarray:
+def _seasonal_features(indices: np.ndarray, period: float) -> np.ndarray:
     angle = 2.0 * np.pi * np.asarray(indices, dtype=float) / float(period)
     return np.column_stack([np.sin(angle), np.cos(angle)])
 
@@ -75,7 +75,7 @@ def fit_lstm(train: np.ndarray, horizon: int, cfg: LSTMConfig, period: int | Non
     if period:
         trend_coef = np.polyfit(indices, series, 1)
         work = series - np.polyval(trend_coef, indices)
-        features = _seasonal_features(indices, int(period))
+        features = _seasonal_features(indices, float(period))
 
     mean = float(np.mean(work))
     std = float(np.std(work))
@@ -169,7 +169,7 @@ def fit_lstm(train: np.ndarray, horizon: int, cfg: LSTMConfig, period: int | Non
             cur = window[-lookback:]
             if period:
                 feat = _seasonal_features(
-                    np.arange(future_start + step - lookback, future_start + step), int(period)
+                    np.arange(future_start + step - lookback, future_start + step), float(period)
                 )
                 batch = np.hstack([cur[:, None], feat])
             else:
