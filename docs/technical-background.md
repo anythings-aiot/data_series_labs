@@ -1,0 +1,473 @@
+# 时序预测系统技术背景：合成数据发生器 + ARIMA / LSTM 对比
+
+## 1. 文档目的与范围
+
+本文说明这个时序预测系统的数据从哪来、怎么被处理、界面展示什么，作为后续编码的依据。
+
+包含三部分：
+
+- 数据发生器：用可配置的基准曲线加噪声，按指定频率和时长生成等间隔时间序列。
+- 数据处理器：对同一条序列分别跑 ARIMA 和 LSTM，输出拟合曲线、预测曲线与评价指标。
+- WebUI：设置发生器参数和模型参数，展示数据曲线、预测曲线和数据描述。
+
+不包含：真实设备数据接入、数据库存储、多用户与权限、模型持久化部署。
+
+## 2. 数据处理来源确认
+
+### 2.1 结论
+
+系统只使用内置数据发生器生成的合成序列，不读取外部数据文件、数据库或消息队列。每次请求携带完整的发生器参数与随机种子，服务端按参数现场生成序列，再交给 ARIMA 和 LSTM 处理。也就是说，数据来源是确定的、可复现的、与外部环境解耦的。
+
+### 2.2 数据链路
+
+```
+发生器参数(JSON) + seed
+        │
+        ▼
+[数据发生器] 基准曲线 + 噪声 + 质量扰动  →  等间隔序列 y(t)
+        │
+        ├──────────────┬──────────────┐
+        ▼              ▼              ▼
+   描述统计        ARIMA 分支      LSTM 分支
+   (均值/方差/      (差分+定阶+      (滑窗+标准化+
+    分位数/ADF)      预测+置信区间)   训练+递归预测)
+        │              │              │
+        └──────────────┴──────────────┘
+                       ▼
+             统一指标 + 曲线数据
+                       ▼
+                Tornado API → Vue3 WebUI
+```
+
+同一条 `y(t)` 同时进入两个模型，训练段和测试段切分完全一致，因此指标可以横向比较。
+
+### 2.3 为什么只用合成数据
+
+- 可控：基准曲线的形状、噪声强度、采样率都能逐项调节，方便观察模型在不同信号形态下的表现。
+- 可复现：固定 seed 后同参数生成同一条序列，问题定位不依赖外部数据。
+- 可评估：合成数据知道真实的基准曲线，可以同时看模型对趋势的拟合和对噪声的抑制。
+- 边界清晰：先把发生器、处理器、界面三段链路跑通，真实数据接入时只需替换数据入口，处理链路不需要改。
+
+代价是合成数据与真实 IoT 数据存在分布差异，例如真实的突变、缺失和长周期规律。这一点在扩展点上预留了替换点，不作为本期范围。
+
+## 3. 系统总体架构
+
+后端 Tornado 提供 HTTP 接口和静态资源，前端 Vue3 单页应用负责参数输入与图表展示，计算全部在后端进程内完成。
+
+```
+┌──────────────────────────────────────────────┐
+│ 浏览器 Vue3 (Vite 构建)                        │
+│  参数面板 │ ECharts 曲线 │ 指标卡 │ 描述统计表    │
+└───────────────────┬──────────────────────────┘
+                    │ JSON over HTTP
+┌───────────────────▼──────────────────────────┐
+│ Tornado 服务                                   │
+│  /api/defaults   返回默认参数                   │
+│  /api/generate   生成序列 + 描述统计             │
+│  /api/forecast   生成 + ARIMA + LSTM + 指标     │
+│  静态文件: web/dist                              │
+└───────────────────┬──────────────────────────┘
+                    │ 进程内调用
+┌───────────────────▼──────────────────────────┐
+│ 计算层                                         │
+│  generator: 基准曲线 / 噪声 / 采样 / 扰动        │
+│  processor: 预处理 / ARIMA / LSTM / 指标        │
+└──────────────────────────────────────────────┘
+```
+
+设计约束：
+
+- 服务无状态，不保存上一轮结果；同一份参数加 seed 一定得到同一结果。
+- 计算同步执行，接口直接返回结果。LSTM 在小样本上训练控制在数秒内，超出范围时前端提示缩短序列或降低训练轮数。
+- 发生器与处理器之间只通过数组和参数对象交互，两者不共享全局状态。
+
+## 4. 数据发生器
+
+### 4.1 时间轴与采样参数
+
+三个参数决定时间轴，全部放在生成器配置的顶层：
+
+| 参数 | 含义 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `sample_rate` | 采样率 / 数据频率，单位 Hz | 1.0 | 每秒采样点数，必须大于 0 |
+| `duration` | 序列时长，单位秒 | 600 | 必须大于 0 |
+| `start_time` | 起始时间戳，单位秒 | 0 | 只影响输出时间轴的绝对位置 |
+| `seed` | 随机种子 | 42 | 整数，固定后结果可复现 |
+
+推导规则：
+
+- 采样间隔 `dt = 1 / sample_rate`
+- 样本数 `N = floor(duration * sample_rate) + 1`
+- 时间戳 `t[i] = start_time + i * dt`
+
+采样率是最容易混淆的点，这里明确：`sample_rate` 是每秒点数，不是"采样周期"。20 Hz 表示每秒 20 个点，间隔 50 ms。如果用户更习惯填采样间隔，前端在输入框旁边实时显示换算后的 `dt` 和样本数，避免二次理解。当 `duration * sample_rate` 不是整数时按向下取整，并在响应里返回实际的 `N`。
+
+### 4.2 基准曲线发生器
+
+基准曲线由若干组件相加得到，每个组件形如 `{type, weight, params}`，用户可以增删组件。组件库固定为以下几种，参数定义清晰，后续加组件只需新增一个函数并在注册表登记：
+
+| type | 参数 | 生成公式 |
+| --- | --- | --- |
+| `constant` | `level` | `y = level` |
+| `linear` | `slope`, `intercept` | `y = slope * t + intercept` |
+| `sine` | `amplitude`, `period`, `phase` | `y = amplitude * sin(2πt / period + phase)` |
+| `step` | `at`, `height` | `y = height`（`t >= at` 时，否则 0） |
+| `gaussian_bump` | `center`, `width`, `height` | `y = height * exp(-((t - center)²) / (2 * width²))` |
+| `exp_decay` | `amplitude`, `decay` | `y = amplitude * exp(-decay * t)` |
+| `piecewise_linear` | `points`（`[t, y]` 列表） | 按时间线性插值，超出范围取端点值 |
+
+基准值 `baseline(t) = Σ weight_i * component_i(t)`。组件权重可以为负数，用于抵消某个分量，这一点在多周期叠加时有用。
+
+默认配置给出一条"带线性上升趋势的周期波动"，接近常见传感器读数：`linear(slope=0.02)` + `sine(amplitude=5, period=120)` + `constant(level=50)`。
+
+### 4.3 噪声发生器
+
+噪声在基准曲线之上叠加，配置分为噪声类型和噪声幅度两部分。
+
+噪声类型：
+
+| type | 参数 | 特点 |
+| --- | --- | --- |
+| `gaussian` | `sigma` | 白噪声，最常用 |
+| `uniform` | `bound` | 均匀分布，范围 `[-bound, bound]` |
+| `student_t` | `df` | 厚尾，模拟偶发跳变 |
+| `ar1` | `sigma`, `phi` | 一阶自相关噪声，模拟慢漂移，`phi` 取 0.5~0.95 |
+
+噪声幅度由 `variance_range` 控制，含义是噪声标准差的取值范围：
+
+- `variance_range = [sigma_min, sigma_max]`，默认 `[1.0, 1.0]`，两端相等时是恒定方差。
+- 两端不等时，按 `variance_mode` 在时间上变化：`piecewise`（默认，等分若干段，每段标准差在区间内随机取值）或 `linear`（标准差从 `sigma_min` 线性过渡到 `sigma_max`）。
+- `segments` 控制 `piecewise` 的分段数，默认 4。
+
+这样既支持"噪声强度固定"，也支持"前段平稳后段抖动变大"这类场景，用来观察模型对异方差的敏感度。
+
+### 4.4 数据质量扰动
+
+可选的扰动，默认全部关闭，避免默认配置就掩盖模型本身的误差：
+
+| 参数 | 含义 | 默认值 |
+| --- | --- | --- |
+| `missing_rate` | 随机置为缺失的比例 | 0 |
+| `outlier_rate` | 随机异常点的比例 | 0 |
+| `outlier_scale` | 异常点偏移量，按 `±k * sigma` 计算 | 5 |
+| `quantization` | 数值量化步长 | 0（不量化） |
+
+缺失用 `NaN` 表示并保留在原始输出里，是否插值由处理器的预处理决定；这样描述统计和模型看到的是同一份原始数据。
+
+### 4.5 输出结构与可复现性
+
+生成器输出一个对象，包含完整链路数据，便于前端分别画基准线和实测线：
+
+```json
+{
+  "meta": {
+    "sample_rate": 1.0,
+    "dt": 1.0,
+    "duration": 600,
+    "count": 601,
+    "seed": 42
+  },
+  "t": [0, 1, 2],
+  "baseline": [55.0, 55.3, 55.6],
+  "noise": [0.42, -0.18, 1.03],
+  "y": [55.42, 55.12, 56.63]
+}
+```
+
+随机性全部由 `numpy.random.default_rng(seed)` 派生的子流产生：基准曲线组件本身不含随机，噪声、分段方差、缺失位置、异常点位置依次从未重复的子流取样。这样增加或删除某个随机步骤不会改变其他步骤的结果。
+
+### 4.6 参数定义表
+
+生成器配置用 dataclass 定义并带默认值，字段与前端表单一一对应：
+
+```python
+@dataclass
+class GeneratorConfig:
+    sample_rate: float = 1.0
+    duration: float = 600.0
+    start_time: float = 0.0
+    seed: int = 42
+    components: list[ComponentConfig] = ...
+    noise: NoiseConfig = ...
+    disturbance: DisturbanceConfig = ...
+```
+
+组件、噪声、扰动的嵌套结构同上文表格。所有字段在 `/api/defaults` 中返回，前端不硬编码默认值，后端改默认值前端自动跟随。
+
+## 5. 数据处理器
+
+### 5.1 处理流程
+
+输入是生成器输出的 `y` 序列，处理分四步：
+
+1. 预处理：缺失值处理，得到干净序列。
+2. 切分：选出最后一段作为测试段，测试段长度就是预测步数 `horizon`。
+3. 训练与预测：ARIMA 和 LSTM 各自在训练段上拟合，预测测试段，同时给出训练段的拟合值。
+4. 汇总：对两个模型在测试段上算同一组指标，连同描述统计一起返回。
+
+预测步数有两种给法，`horizon` 优先：
+
+- 不填 `horizon`：`horizon = int(N * test_ratio)`，`test_ratio` 默认 0.2，601 个点时约 120 步。
+- 填了 `horizon`：直接作为测试段长度，训练段为前 `N - horizon` 个点，`test_ratio` 不再参与切分。
+
+```python
+clean = preprocess(y)
+horizon = cfg.horizon or int(len(clean) * cfg.test_ratio)
+split = len(clean) - horizon
+train, test = clean[:split], clean[split:]
+arima_result = run_arima(train, horizon=horizon)
+lstm_result = run_lstm(train, horizon=horizon, config=lstm_config)
+```
+
+界面上的 `test_ratio` 和 `horizon` 同时保留，两者都填时按 `horizon` 执行，并在结果里回显实际使用的 `split_index` 和 `horizon`，避免误解。边界检查：`horizon` 至少为 `lookback + 1`，且不超过 `N - 30`，否则训练段太短无法建模，返回 400。
+
+### 5.2 预处理
+
+- 缺失值：线性插值，序列首尾的缺失用最近的有效值填充。插值前记录缺失数量并在响应中返回。
+- 标准化：只对 LSTM 使用，用训练段的均值和标准差做 z-score，测试段的变换复用训练段统计量，避免信息泄漏。ARIMA 不做标准化，差分由模型自身的 `d` 处理。
+- 不剔除异常点：异常保持原样，异常点对两个模型的影响正是需要观察的现象。
+
+### 5.3 ARIMA 分支
+
+用 `statsmodels.tsa.arima.model.ARIMA`，不使用 pmdarima（Python 3.13 的轮子支持不稳定），定阶自己枚举：
+
+- 用户可选手动阶数 `(p, d, q)`，也可以选 `auto`。
+- `auto` 时在 `p ∈ [0, p_max]`、`q ∈ [0, q_max]`、`d ∈ [0, d_max]` 上遍历，默认上限都是 2，共 27 种组合，按 AIC 取最优，跳过不收敛的组合。
+- 季节项本期不做，`seasonal_order` 固定关闭。
+- 输出：
+  - `fitted`：训练段的一步向前拟合值。
+  - `forecast`：测试段长度的预测。
+  - `conf_int`：95% 置信区间上下界，对应前端阴影带。
+  - `order`、`aic`、`bic`：实际选中的阶数和信息准则。
+
+关于 `d` 的提醒：趋势性明显的合成序列通常 `d = 1` 合适；完全平稳的正弦加噪声序列 `d = 0` 更好。`auto` 模式用 AIC 选择，有时会偏向更复杂的模型，因此界面上保留手动指定阶数的入口。
+
+### 5.4 LSTM 分支
+
+PyTorch 实现，不做序列生成，只做单步预测加递归外推。
+
+网络结构：
+
+```
+输入 (batch, lookback, 1)
+  → LSTM(input_size=1, hidden_size=64, num_layers=2, dropout=0.1)
+  → 取最后时刻隐状态
+  → Linear(64, 1)
+  → 输出 (batch, 1)
+```
+
+训练配置：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `lookback` | 30 | 用过去多少个点预测下一个点 |
+| `hidden_size` | 64 | 隐层维度 |
+| `num_layers` | 2 | LSTM 层数 |
+| `epochs` | 100 | 最大训练轮数 |
+| `batch_size` | 32 | 批大小 |
+| `lr` | 0.01 | Adam 学习率 |
+| `patience` | 10 | 验证损失连续不下降的容忍轮数，触发提前停止 |
+| `train_ratio` | 0.8 | 训练段内部再切出的训练/验证比例，按时间顺序切分，不打乱 |
+
+训练与预测细节：
+
+- 损失函数 MSELoss，优化器 Adam，固定 `torch.manual_seed(seed)` 保证可复现。
+- 设备优先使用 MPS（Apple Silicon），不可用时回落 CPU。
+- 推理时先把训练段最后 `lookback` 个点作为输入窗口，预测下一步，把预测值追加进窗口继续预测，直到覆盖测试段长度。
+- 输出与 ARIMA 对齐：`fitted` 为训练段逐点预测，`forecast` 为测试段递归预测，`loss_curve` 为训练/验证损失随轮次的变化，便于前端展示是否过拟合。
+
+小样本风险：几百个点的序列上，LSTM 容易在训练段上过拟合。默认用两层小网络加 dropout 和提前停止控制，界面允许把 `hidden_size`、`num_layers`、`epochs` 调小。
+
+### 5.5 评价指标
+
+两个模型使用同一个指标函数，全部在测试段上计算：
+
+| 指标 | 公式 | 用途 |
+| --- | --- | --- |
+| MAE | `mean(|y - ŷ|)` | 平均绝对误差，量纲与序列一致 |
+| RMSE | `sqrt(mean((y - ŷ)²))` | 对大误差更敏感 |
+| MAPE | `mean(|y - ŷ| / |y|) * 100%` | 相对误差，`y` 接近 0 时跳过该点 |
+| R² | `1 - SS_res / SS_tot` | 拟合优度，可能为负 |
+| 耗时 | 训练加预测的墙钟时间 | 反映两种方法的计算成本 |
+
+描述统计单独对整条序列计算，不区分模型：样本数、缺失数、均值、标准差、最小值、25/50/75 分位数、最大值、偏度、峰度、ADF 检验的 p 值。ADF 用来提示序列是否平稳，帮助解释 ARIMA 定阶结果。
+
+### 5.6 保证两种模型可比
+
+- 同一份 `y`，同一个切分点，测试段完全一致。
+- 两边的超参数都不针对当前序列做人工调优，使用界面上的统一默认值，除非用户主动修改。
+- ARIMA 的 `auto` 定阶和 LSTM 的提前停止都属于模型内部选择，允许存在，但要在响应里返回实际使用的阶数和训练轮数，避免"看起来一样其实不一样"。
+- 指标计算前不做额外平滑，异常点照常计入。
+
+## 6. WebUI 与服务接口
+
+### 6.1 页面结构
+
+单页布局，左侧参数区、右侧结果区，宽度不足时上下堆叠：
+
+```
+┌─────────────────────────────────────────────────────┐
+│ 标题 │ 生成数据 │ 运行预测 │ 重置                     │
+├───────────────┬─────────────────────────────────────┤
+│ 参数面板       │ 图 1：原始序列 + 基准曲线 + 分界虚线   │
+│  采样与时长    │ 图 2：测试段实际值 + ARIMA 预测       │
+│  基准曲线组件  │        + LSTM 预测 + ARIMA 置信带     │
+│  噪声          │ 运行日志：步骤、时间、耗时             │
+│  扰动          │ 指标卡：ARIMA vs LSTM（MAE/RMSE/…）   │
+│  模型参数      │ 描述统计表                            │
+│                │ LSTM 损失曲线（折叠）                  │
+└───────────────┴─────────────────────────────────────┘
+```
+
+交互约定：
+
+- 点"生成数据"只调用 `/api/generate`，刷新图 1 和描述统计。
+- 点"运行预测"调用 `/api/forecast`，后端重新生成同一条序列后跑两个模型，一次返回全部结果。
+- 计算中按钮置灰并显示进度文字，LSTM 训练较慢时不阻塞页面渲染。
+- 图表使用 ECharts，训练段与测试段用不同透明度区分，预测起点画一条竖向虚线，默认开启框选缩放。
+- 结果区提供"导出 CSV"和"导出图片"两个按钮。CSV 由前端把响应中的 `t`、`y`、`baseline`、两个模型的 `forecast`、`conf_int` 拼成一张表，列名为 `t,y,baseline,arima_forecast,arima_lower,arima_upper,lstm_forecast`；图片用 ECharts 的 `getDataURL` 导出 PNG，背景白色，宽高跟随当前图表。
+
+### 6.2 接口定义
+
+```text
+GET  /api/defaults
+  → { generator: {...}, forecast: {...}, specs: { baseline: {...}, noise: {...} } }
+
+POST /api/generate
+  body: { generator: GeneratorConfig }
+  → { series: {...}, stats: {...}, logs: [...] }
+
+POST /api/forecast
+  body: { generator: GeneratorConfig, forecast: ForecastConfig }
+  → {
+      series: {...},
+      split_index: 481,
+      horizon: 120,
+      arima: { order, aic, bic, fitted, forecast, conf_int, metrics, elapsed_ms },
+      lstm:  { lookback, device, epochs_run, fitted, forecast, loss_curve, metrics, elapsed_ms },
+      stats: {...},
+      logs: [...],
+      total_ms: 1618.3
+    }
+```
+
+`logs` 的每一项是 `{ stage, message, time, elapsed_ms }`，stage 依次为 generate、preprocess、split、arima、lstm、metrics、describe、done，前端按顺序渲染成运行日志卡。
+```
+
+约定：
+
+- 请求体字段全部可选，缺省时用后端默认值补全，便于前端只提交改过的参数。
+- 参数校验失败返回 400，结构为 `{error: {field, message}}`，前端定位到具体输入框。
+- 计算异常返回 500 并带 `error.message`，ARIMA 不收敛这类可预期问题返回 200，在 `arima.error` 中说明，LSTM 结果照常返回。
+- 请求设置 60 秒超时，超过后前端提示缩短时长或降低训练轮数。
+
+### 6.3 参数面板
+
+参数按四组折叠，默认展开发生器组：
+
+1. 采样与时长：`sample_rate`、`duration`、`start_time`、`seed`，旁边实时显示 `dt`、样本数。
+2. 基准曲线：组件列表，每条可选类型并显示对应参数字段，支持添加、删除、调整权重。
+3. 噪声与扰动：噪声类型、`variance_range`、`variance_mode`、`segments`，扰动项默认收起。
+4. 模型参数：`test_ratio`、`horizon`（留空表示用 `test_ratio` 推导）、ARIMA 的 `auto` 开关与 `(p,d,q)` 上下限、LSTM 的 `lookback`、`hidden_size`、`epochs`、`lr`。
+
+数值输入统一做范围校验，例如 `sample_rate` 限制在 0.01~1000，`test_ratio` 限制在 0.05~0.5，`horizon` 填值时按 5.1 的边界规则校验。
+
+## 7. 技术选型与环境
+
+| 层 | 选型 | 理由 |
+| --- | --- | --- |
+| Web 服务 | Tornado 6.5 | 环境已安装，单进程异步，托管静态资源方便 |
+| 前端 | Vue3 + Vite + ECharts | 组件化表单，ECharts 适合多序列叠加与置信带 |
+| LSTM | PyTorch | Python 3.13 支持好，训练循环可控，可固定种子 |
+| ARIMA | statsmodels | 标准实现，提供置信区间和信息准则 |
+| 数值 | numpy / pandas | 数据整理与统计 |
+
+当前环境：macOS，Python 3.13.5（miniconda），Node 24。需要新增的依赖是 `statsmodels`、`torch`、`scipy`（statsmodels 依赖）。安装命令：
+
+```bash
+python3 -m pip install statsmodels torch
+cd web && npm install
+```
+
+`pmdarima` 不使用；前端构建产物放在 `web/dist`，由 Tornado 的静态文件处理器直接托管，开发时可用 Vite 的代理指向 Tornado 端口。
+
+启动方式（Makefile 提供后台启停）：
+
+```bash
+make install        # 安装后端与前端依赖
+make start          # 构建前端并后台启动后端，访问 http://127.0.0.1:8888
+make dev            # 后端 + Vite 热更新，访问 http://127.0.0.1:5173
+make stop           # 停止后端与前端
+make status         # 查看运行状态
+make backend-log    # 跟踪后端日志
+make web-log        # 跟踪前端日志
+```
+
+PID 与日志放在 `.run/` 目录，端口可用 `PORT`、`WEB_PORT` 覆盖，例如 `make dev PORT=9000`。Python 解释器默认取当前终端里的 `python3`，启动时会打印实际路径；需要指定时用 `make start PYTHON=/path/to/python`。
+
+设备选择：启动日志会打印 LSTM 使用的设备，Apple Silicon 上走 MPS，否则用 CPU。默认参数下 ARIMA 约 0.6 秒，LSTM 首次约 4 秒、之后 1 秒左右。
+
+## 8. 目录结构
+
+```text
+arima_lstm/
+├── app/
+│   ├── generator/
+│   │   ├── config.py        # GeneratorConfig 及各子配置 dataclass
+│   │   ├── baseline.py      # 基准曲线组件注册表
+│   │   ├── noise.py         # 噪声类型与方差调度
+│   │   └── sampler.py       # 时间轴、扰动、组装输出
+│   ├── processor/
+│   │   ├── preprocess.py    # 缺失插值、切分、标准化
+│   │   ├── arima_model.py   # 定阶、拟合、预测
+│   │   ├── lstm_model.py    # 网络、训练、递归预测
+│   │   ├── metrics.py       # 指标与描述统计
+│   │   └── pipeline.py      # 串联生成与两个模型
+│   ├── server/
+│   │   ├── handlers.py      # generate / forecast / defaults
+│   │   └── app.py           # Tornado 应用与静态文件
+│   └── schemas.py           # JSON 序列化与参数校验
+├── web/
+│   ├── src/
+│   │   ├── App.vue          # 页面状态、图表配置、CSV 与图片导出
+│   │   ├── api.js
+│   │   ├── style.css
+│   │   └── components/
+│   │       ├── ParamForm.vue
+│   │       └── EChart.vue
+│   ├── dist/                # 构建产物
+│   ├── index.html
+│   ├── package.json
+│   └── vite.config.js
+├── docs/
+│   └── technical-background.md
+├── requirements.txt
+└── run.py                   # 启动入口
+```
+
+## 9. 配置与扩展点
+
+- 新增基准曲线类型：在 `baseline.py` 的注册表加一个函数，函数签名统一为 `(t: np.ndarray, params: dict) -> np.ndarray`，前端类型下拉从注册表读取。
+- 新增噪声类型：在 `noise.py` 加生成函数并登记，`variance_range` 的调度逻辑复用，不需要改调用方。
+- 调整默认参数：只改 `config.py` 的 dataclass 默认值，前端通过 `/api/defaults` 自动同步。
+- 接入真实数据：`pipeline.py` 的入口只依赖 `y` 数组与 `t` 数组，替换数据入口即可复用两个模型。
+- 增加第三个模型：实现 `fit(train) -> fitted` 与 `forecast(horizon)` 两个方法，在 pipeline 里并行汇聚指标。
+
+## 10. 风险与已确认决策
+
+已知风险：
+
+- 依赖体积：`torch` 在 macOS 上约数百 MB，首次安装耗时较长。
+- ARIMA 稳定性：短序列或接近非平稳的序列可能出现不收敛，需要降级处理并在界面提示。
+- LSTM 过拟合：小样本下验证损失可能很早就开始上升，提前停止能缓解但不能消除。
+- 计算时长：序列拉长到上万点时，ARIMA 网格搜索和 LSTM 训练都会明显变慢，接口超时需要前端给出明确提示。
+- 前端构建：Vue3 使用 Vite，运行前需要 `npm install && npm run build`，否则 `/` 没有页面。
+
+已确认决策：
+
+1. 预测步数同时支持 `test_ratio` 和 `horizon`，两者都填时 `horizon` 优先，结果回显实际切分点。
+2. ARIMA 不做季节性，界面不暴露 `seasonal_order`，本期只做非季节模型。
+3. 结果支持导出 CSV 和图表 PNG，CSV 由前端从接口响应拼装，不新增后端导出接口。
+4. 图表保留 ECharts 默认的框选缩放，不做多图联动。
+
+以上四项确认后再进入编码阶段。

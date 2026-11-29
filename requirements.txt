@@ -1,0 +1,6 @@
+tornado>=6.5
+numpy>=2.0
+pandas>=2.0
+scipy>=1.13
+statsmodels>=0.15
+torch>=2.5

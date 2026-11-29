@@ -1,0 +1,88 @@
+# 时序预测实验台
+
+用合成数据对比 ARIMA 与 LSTM 的时序拟合和预测效果。后端 Tornado 负责生成数据、训练模型，前端 Vue3 + ECharts 负责参数设置和结果展示。
+
+## 功能
+
+- 数据发生器：基准曲线（常数、线性、正弦、阶跃、高斯脉冲、指数衰减、分段线性）+ 噪声（高斯、均匀、t 分布、AR(1)）+ 方差范围与采样率设置，可选缺失、异常点、量化扰动。
+- 数据处理器：同一条序列分别跑 ARIMA 和 LSTM，输出拟合曲线、预测曲线、ARIMA 置信区间与评价指标。
+- WebUI：参数面板、原始序列图、预测对比图、指标表、数据描述、LSTM 损失曲线、运行日志（步骤与耗时）。
+- 结果可导出 CSV 和图表 PNG。
+
+数据全部来自内置发生器，不读取外部文件或数据库；固定 seed 后同一组参数得到同一条序列。
+
+## 截图
+![main_ui](docs/screen.jpg)
+
+## 技术背景说明
+[技术背景](docs/technical-background.md)
+
+## 环境
+
+- Python 3.13（当前终端环境即可）
+- Node 20+
+- MacOS 上 LSTM 优先使用 MPS，没有则用 CPU
+
+## 安装
+
+```bash
+make install
+```
+
+等价于：
+
+```bash
+python3 -m pip install -r requirements.txt
+cd web && npm install
+```
+
+## 启动
+
+```bash
+make start        # 构建前端并后台启动后端，访问 http://127.0.0.1:8888
+make dev          # 后端 + Vite 热更新，访问 http://127.0.0.1:5173
+make stop         # 停止后端与前端
+make status       # 查看运行状态
+make backend-log  # 跟踪后端日志
+make web-log      # 跟踪前端日志
+```
+
+端口和解释器可覆盖：
+
+```bash
+make dev PORT=9000 WEB_PORT=5174 PYTHON=/path/to/python
+```
+
+运行状态与日志放在 `.run/` 目录。
+
+## 使用
+
+1. 左侧设置采样率、时长、基准曲线组件、噪声和扰动。
+2. 点「生成数据」查看原始序列和描述统计。
+3. 点「运行预测」，查看 ARIMA 与 LSTM 的拟合、预测、指标和运行日志。
+4. 需要时导出 CSV 或图表图片。
+
+预测步数默认按测试集比例取，填了「预测步数」时以它为准。
+
+
+## 目录结构
+
+```text
+arima_lstm/
+├── app/
+│   ├── generator/      # 基准曲线、噪声、采样
+│   ├── processor/      # 预处理、ARIMA、LSTM、指标、流程
+│   ├── server/         # Tornado 路由与静态资源
+│   └── schemas.py      # 参数校验
+├── web/                # Vue3 + Vite + ECharts
+├── docs/               # 技术背景
+├── Makefile
+├── requirements.txt
+└── run.py
+```
+
+## 说明
+
+- ARIMA 定阶由后端遍历 `p/d/q` 并按 AIC 选择，不使用 pmdarima。
+- LSTM 是单步预测加递归外推，训练段内部按时间顺序切出验证集，验证损失不再下降时提前停止。
+- 两个模型使用同一份数据、同一个切分点、同一组指标，结果可直接对比。

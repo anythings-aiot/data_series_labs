@@ -1,0 +1,594 @@
+<template>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <h1>时序预测实验台</h1>
+        <p class="subtitle">合成数据发生器 + ARIMA / LSTM 对比</p>
+      </div>
+      <div class="actions">
+        <button :disabled="busy || !ready" @click="runGenerate">生成数据</button>
+        <button class="primary" :disabled="busy || !ready" @click="runForecast">
+          {{ busy ? "计算中…" : "运行预测" }}
+        </button>
+        <button :disabled="busy || !ready" @click="resetAll">恢复默认</button>
+        <button :disabled="!series" @click="exportCsv">导出 CSV</button>
+      </div>
+    </header>
+
+    <p v-if="status.text" class="status" :class="status.type">{{ status.text }}</p>
+
+    <main v-if="ready" class="layout">
+      <ParamForm :form="form" :specs="specs" />
+
+      <section class="results">
+        <div class="card chart-card">
+          <div class="card-head">
+            <h3>原始序列与基准曲线</h3>
+            <button class="ghost" :disabled="!overviewOption" @click="downloadChart('overview')">导出图片</button>
+          </div>
+          <EChart v-if="overviewOption" ref="overviewChart" :option="overviewOption" height="300px" />
+          <p v-else class="empty">点击「生成数据」查看曲线</p>
+        </div>
+
+        <div class="card chart-card">
+          <div class="card-head">
+            <h3>预测对比</h3>
+            <button class="ghost" :disabled="!forecastOption" @click="downloadChart('forecast')">导出图片</button>
+          </div>
+          <EChart v-if="forecastOption" ref="forecastChart" :option="forecastOption" height="340px" />
+          <p v-else class="empty">点击「运行预测」，两个模型会分别给出拟合与预测曲线</p>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>运行日志</h3>
+            <span class="hint">{{ logs.length ? `${logs.length} 条记录` : "等待运行" }}</span>
+          </div>
+          <div v-if="logs.length" class="log-list">
+            <div v-for="(item, index) in logs" :key="index" class="log-line">
+              <span class="log-time mono">{{ item.time }}</span>
+              <span class="log-stage" :data-stage="item.stage">{{ stageLabel(item.stage) }}</span>
+              <span class="log-message">{{ item.message }}</span>
+              <span class="log-elapsed mono">{{ item.elapsed_ms == null ? "" : `${item.elapsed_ms} ms` }}</span>
+            </div>
+          </div>
+          <p v-else class="empty">运行「生成数据」或「运行预测」后显示步骤与耗时</p>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>指标对比</h3>
+            <span class="hint">测试段 {{ result?.horizon ?? 0 }} 步</span>
+          </div>
+          <table v-if="metricRows.length">
+            <thead>
+              <tr>
+                <th>模型</th>
+                <th>MAE</th>
+                <th>RMSE</th>
+                <th>MAPE</th>
+                <th>R²</th>
+                <th>耗时</th>
+                <th>说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in metricRows" :key="row.name">
+                <td>{{ row.name }}</td>
+                <td class="mono">{{ fmt(row.mae) }}</td>
+                <td class="mono">{{ fmt(row.rmse) }}</td>
+                <td class="mono">{{ row.mape == null ? "—" : fmt(row.mape) + "%" }}</td>
+                <td class="mono">{{ fmt(row.r2) }}</td>
+                <td class="mono">{{ row.elapsed }}</td>
+                <td>{{ row.note }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-else class="empty">运行预测后显示</p>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>数据描述</h3>
+            <span class="hint">基于插值后的完整序列</span>
+          </div>
+          <div v-if="statRows.length" class="stats-grid">
+            <div v-for="item in statRows" :key="item.label">
+              <span>{{ item.label }}</span>
+              <span class="mono">{{ item.value }}</span>
+            </div>
+          </div>
+          <p v-else class="empty">生成数据后显示</p>
+        </div>
+
+        <div class="card chart-card">
+          <div class="card-head">
+            <h3>LSTM 损失曲线</h3>
+            <button class="ghost" :disabled="!lossOption" @click="downloadChart('loss')">导出图片</button>
+          </div>
+          <EChart v-if="lossOption" ref="lossChart" :option="lossOption" height="240px" />
+          <p v-else class="empty">运行预测后显示</p>
+        </div>
+      </section>
+    </main>
+
+    <p v-else class="empty">正在加载默认参数…</p>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, reactive, ref } from "vue";
+import EChart from "./components/EChart.vue";
+import ParamForm from "./components/ParamForm.vue";
+import { fetchDefaults, postForecast, postGenerate } from "./api";
+
+const form = reactive({ generator: null, forecast: null });
+const specs = ref({ baseline: {}, noise: {} });
+const series = ref(null);
+const stats = ref(null);
+const result = ref(null);
+const busy = ref(false);
+const status = reactive({ text: "", type: "info" });
+const logs = ref([]);
+
+const overviewChart = ref(null);
+const forecastChart = ref(null);
+const lossChart = ref(null);
+
+const ready = computed(() => Boolean(form.generator && form.forecast));
+
+function setStatus(text, type = "info") {
+  status.text = text;
+  status.type = type;
+}
+
+const STAGE_LABELS = {
+  generate: "数据",
+  preprocess: "预处理",
+  split: "切分",
+  arima: "ARIMA",
+  lstm: "LSTM",
+  metrics: "指标",
+  describe: "统计",
+  done: "完成",
+};
+
+function stageLabel(stage) {
+  return STAGE_LABELS[stage] || stage;
+}
+
+function fmt(value, digits = 3) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
+  if (typeof value === "number") {
+    return Math.abs(value) >= 1000 ? value.toFixed(1) : value.toFixed(digits);
+  }
+  return String(value);
+}
+
+async function loadDefaults() {
+  const data = await fetchDefaults();
+  form.generator = data.generator;
+  form.forecast = data.forecast;
+  specs.value = data.specs;
+}
+
+onMounted(async () => {
+  try {
+    await loadDefaults();
+  } catch (error) {
+    setStatus(error.message, "error");
+  }
+});
+
+async function runGenerate() {
+  if (!ready.value || busy.value) return;
+  busy.value = true;
+  setStatus("正在生成数据…");
+  try {
+    const data = await postGenerate({ generator: form.generator });
+    series.value = data.series;
+    stats.value = data.stats;
+    result.value = null;
+    logs.value = data.logs || [];
+    setStatus(`已生成 ${data.series.meta.count} 个样本`, "ok");
+  } catch (error) {
+    setStatus(error.message, "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function runForecast() {
+  if (!ready.value || busy.value) return;
+  busy.value = true;
+  setStatus("正在训练 ARIMA 与 LSTM，通常需要数秒…");
+  try {
+    const data = await postForecast({ generator: form.generator, forecast: form.forecast });
+    series.value = data.series;
+    stats.value = data.stats;
+    result.value = data;
+    logs.value = data.logs || [];
+    setStatus(`预测完成，测试段 ${data.horizon} 步`, "ok");
+  } catch (error) {
+    setStatus(error.message, "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function resetAll() {
+  if (busy.value) return;
+  try {
+    await loadDefaults();
+    series.value = null;
+    stats.value = null;
+    result.value = null;
+    logs.value = [];
+    setStatus("已恢复默认参数");
+  } catch (error) {
+    setStatus(error.message, "error");
+  }
+}
+
+function downloadChart(name) {
+  const charts = { overview: overviewChart, forecast: forecastChart, loss: lossChart };
+  const chart = charts[name]?.value;
+  if (chart) chart.download(`${name}.png`);
+}
+
+function exportCsv() {
+  if (!series.value) {
+    setStatus("没有可导出的数据", "error");
+    return;
+  }
+  const s = series.value;
+  const r = result.value;
+  const split = r ? r.split_index : -1;
+  const pick = (arr, index) => (arr && index >= 0 && index < arr.length && arr[index] != null ? arr[index] : "");
+  const lines = [["t", "y", "baseline", "arima_forecast", "arima_lower", "arima_upper", "lstm_forecast"].join(",")];
+  for (let i = 0; i < s.t.length; i += 1) {
+    const offset = i - split;
+    const row = [
+      s.t[i],
+      pick(s.y, i),
+      pick(s.baseline, i),
+      pick(r?.arima?.forecast, offset),
+      pick(r?.arima?.conf_int?.lower, offset),
+      pick(r?.arima?.conf_int?.upper, offset),
+      pick(r?.lstm?.forecast, offset),
+    ];
+    lines.push(row.join(","));
+  }
+  const blob = new Blob([`\ufeff${lines.join("\n")}`], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "forecast.csv";
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+const overviewOption = computed(() => {
+  const s = series.value;
+  if (!s) return null;
+  const labels = s.t.map((value) => String(value));
+  const markLine = result.value
+    ? {
+        silent: true,
+        symbol: "none",
+        lineStyle: { color: "#b83232", type: "dashed", width: 1 },
+        label: { formatter: "预测起点", position: "insideEndTop", color: "#b83232", fontSize: 11 },
+        data: [{ xAxis: result.value.split_index }],
+      }
+    : undefined;
+  return {
+    color: ["#2b6cb0", "#9aa5b1"],
+    tooltip: { trigger: "axis" },
+    legend: { data: ["实测值", "基准曲线"], top: 0 },
+    grid: { left: 56, right: 24, top: 36, bottom: 52 },
+    xAxis: {
+      type: "category",
+      data: labels,
+      boundaryGap: false,
+      name: "t / s",
+      axisLabel: { interval: Math.max(0, Math.floor(labels.length / 10)) },
+    },
+    yAxis: { type: "value", scale: true },
+    dataZoom: [
+      { type: "inside" },
+      { type: "slider", height: 18, bottom: 8 },
+    ],
+    series: [
+      { name: "实测值", type: "line", data: s.y, symbol: "none", lineStyle: { width: 1.2 }, markLine },
+      { name: "基准曲线", type: "line", data: s.baseline, symbol: "none", lineStyle: { width: 1, type: "dashed" } },
+    ],
+  };
+});
+
+const forecastOption = computed(() => {
+  const s = series.value;
+  const r = result.value;
+  if (!s || !r) return null;
+  const count = s.t.length;
+  const split = r.split_index;
+  const labels = s.t.map((value) => String(value));
+
+  const padAt = (values, offset) => {
+    const out = new Array(count).fill(null);
+    (values || []).forEach((value, index) => {
+      const position = offset + index;
+      if (position >= 0 && position < count) out[position] = value;
+    });
+    return out;
+  };
+
+  const lower = new Array(count).fill(null);
+  const band = new Array(count).fill(null);
+  const ci = r.arima?.conf_int || {};
+  (ci.lower || []).forEach((value, index) => {
+    const position = split + index;
+    const upper = ci.upper?.[index];
+    if (position < count && value != null && upper != null) {
+      lower[position] = value;
+      band[position] = Number((upper - value).toFixed(6));
+    }
+  });
+
+  return {
+    color: ["#9aa5b1", "#e8a33d", "#d96c3f", "#2f855a", "#2b6cb0"],
+    tooltip: { trigger: "axis" },
+    legend: { top: 0, data: ["实测值", "ARIMA 拟合", "LSTM 拟合", "ARIMA 预测", "LSTM 预测"] },
+    grid: { left: 56, right: 30, top: 40, bottom: 52 },
+    xAxis: {
+      type: "category",
+      data: labels,
+      boundaryGap: false,
+      name: "t / s",
+      axisLabel: { interval: Math.max(0, Math.floor(labels.length / 10)) },
+    },
+    yAxis: { type: "value", scale: true },
+    dataZoom: [
+      { type: "inside" },
+      { type: "slider", height: 18, bottom: 8 },
+    ],
+    series: [
+      {
+        name: "ARIMA 区间下界",
+        type: "line",
+        stack: "ci",
+        data: lower,
+        symbol: "none",
+        lineStyle: { opacity: 0 },
+        silent: true,
+        tooltip: { show: false },
+        legendHoverLink: false,
+      },
+      {
+        name: "ARIMA 区间",
+        type: "line",
+        stack: "ci",
+        data: band,
+        symbol: "none",
+        lineStyle: { opacity: 0 },
+        areaStyle: { color: "rgba(43, 108, 176, 0.18)" },
+        silent: true,
+        legendHoverLink: false,
+      },
+      {
+        name: "实测值",
+        type: "line",
+        data: s.y,
+        symbol: "none",
+        lineStyle: { width: 1.2 },
+        markLine: {
+          silent: true,
+          symbol: "none",
+          lineStyle: { color: "#b83232", type: "dashed", width: 1 },
+          label: { formatter: "预测起点", position: "insideEndTop", color: "#b83232", fontSize: 11 },
+          data: [{ xAxis: split }],
+        },
+      },
+      { name: "ARIMA 拟合", type: "line", data: padAt(r.arima?.fitted, 0), symbol: "none", lineStyle: { width: 1, type: "dashed" } },
+      { name: "LSTM 拟合", type: "line", data: padAt(r.lstm?.fitted, 0), symbol: "none", lineStyle: { width: 1, type: "dashed" } },
+      { name: "ARIMA 预测", type: "line", data: padAt(r.arima?.forecast, split), symbol: "circle", symbolSize: 4, lineStyle: { width: 2 } },
+      { name: "LSTM 预测", type: "line", data: padAt(r.lstm?.forecast, split), symbol: "circle", symbolSize: 4, lineStyle: { width: 2 } },
+    ],
+  };
+});
+
+const lossOption = computed(() => {
+  const curve = result.value?.lstm?.loss_curve;
+  if (!curve || !curve.length) return null;
+  return {
+    color: ["#2b6cb0", "#d96c3f"],
+    tooltip: { trigger: "axis" },
+    legend: { data: ["训练损失", "验证损失"], top: 0 },
+    grid: { left: 56, right: 24, top: 36, bottom: 32 },
+    xAxis: { type: "category", data: curve.map((point) => String(point.epoch)), name: "轮次", boundaryGap: false },
+    yAxis: { type: "value", scale: true, name: "MSE" },
+    series: [
+      { name: "训练损失", type: "line", data: curve.map((point) => point.train_loss), symbol: "none" },
+      { name: "验证损失", type: "line", data: curve.map((point) => point.val_loss), symbol: "none", lineStyle: { type: "dashed" } },
+    ],
+  };
+});
+
+const metricRows = computed(() => {
+  const r = result.value;
+  if (!r) return [];
+  const arimaOrder = r.arima?.order ? `ARIMA${r.arima.order.join(",")}` : r.arima?.error || "拟合失败";
+  return [
+    {
+      name: "ARIMA",
+      ...r.arima.metrics,
+      elapsed: `${Math.round(r.arima.elapsed_ms)} ms`,
+      note: arimaOrder,
+    },
+    {
+      name: "LSTM",
+      ...r.lstm.metrics,
+      elapsed: `${Math.round(r.lstm.elapsed_ms)} ms`,
+      note: `${r.lstm.epochs_run} 轮 / 窗口 ${r.lstm.lookback}`,
+    },
+  ];
+});
+
+const statRows = computed(() => {
+  const s = stats.value;
+  if (!s) return [];
+  return [
+    { label: "样本数", value: String(s.count) },
+    { label: "缺失数", value: String(s.missing) },
+    { label: "均值", value: fmt(s.mean) },
+    { label: "标准差", value: fmt(s.std) },
+    { label: "最小值", value: fmt(s.min) },
+    { label: "25% 分位", value: fmt(s.q25) },
+    { label: "中位数", value: fmt(s.q50) },
+    { label: "75% 分位", value: fmt(s.q75) },
+    { label: "最大值", value: fmt(s.max) },
+    { label: "偏度", value: fmt(s.skew) },
+    { label: "峰度", value: fmt(s.kurtosis) },
+    { label: "ADF p 值", value: s.adf_pvalue == null ? "—" : s.adf_pvalue.toExponential(2) },
+  ];
+});
+</script>
+
+<style scoped>
+.app {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 20px 24px 40px;
+}
+
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.brand h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.subtitle {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.status {
+  margin: 0 0 14px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 13px;
+}
+
+.status.error {
+  background: #fdecec;
+  color: var(--danger);
+}
+
+.status.ok {
+  background: #e9f5ee;
+  color: var(--ok);
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: 360px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.results {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.log-line {
+  display: grid;
+  grid-template-columns: 92px 64px minmax(0, 1fr) 90px;
+  gap: 10px;
+  align-items: baseline;
+  font-size: 12.5px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.log-line:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.log-time {
+  color: var(--muted);
+}
+
+.log-stage {
+  justify-self: start;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.log-stage[data-stage="arima"] {
+  background: #f0e9ff;
+  color: #6b46c1;
+}
+
+.log-stage[data-stage="lstm"] {
+  background: #fff1e6;
+  color: #b7791f;
+}
+
+.log-stage[data-stage="done"] {
+  background: #e9f5ee;
+  color: var(--ok);
+}
+
+.log-message {
+  word-break: break-word;
+}
+
+.log-elapsed {
+  text-align: right;
+  color: var(--muted);
+}
+
+@media (max-width: 1080px) {
+  .layout {
+    grid-template-columns: 1fr;
+  }
+
+  .log-line {
+    grid-template-columns: 80px 56px minmax(0, 1fr) 76px;
+    font-size: 12px;
+  }
+}
+</style>
