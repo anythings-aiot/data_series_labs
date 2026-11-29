@@ -135,7 +135,7 @@
 
 噪声幅度由 `variance_range` 控制，含义是噪声标准差的取值范围：
 
-- `variance_range = [sigma_min, sigma_max]`，默认 `[1.0, 1.0]`，两端相等时是恒定方差。
+- `variance_range = [sigma_min, sigma_max]`，默认 `[1.0, 2.0]`，两端相等时是恒定方差。
 - 两端不等时，按 `variance_mode` 在时间上变化：`piecewise`（默认，等分若干段，每段标准差在区间内随机取值）或 `linear`（标准差从 `sigma_min` 线性过渡到 `sigma_max`）。
 - `segments` 控制 `piecewise` 的分段数，默认 4。
 
@@ -231,8 +231,8 @@ lstm_result = run_lstm(train, horizon=horizon, config=lstm_config)
 
 用 `statsmodels.tsa.arima.model.ARIMA`，不使用 pmdarima（Python 3.13 的轮子支持不稳定），定阶自己枚举：
 
-- 用户可选手动阶数 `(p, d, q)`，也可以选 `auto`。
-- `auto` 时在 `p ∈ [0, p_max]`、`q ∈ [0, q_max]`、`d ∈ [0, d_max]` 上遍历，默认上限都是 2，共 27 种组合，按 AIC 取最优，跳过不收敛的组合。
+- 用户可选手动阶数 `(p, d, q)`，也可以选 `auto`；默认使用手动阶数 `(2, 1, 1)`，便于固定模型横向对比。
+- `auto` 时在 `p ∈ [0, p_max]`、`q ∈ [0, q_max]`、`d ∈ [0, d_max]` 上遍历，默认上限为 `p_max = 2`、`q_max = 2`、`d_max = 1`，按 AIC 取最优，跳过不收敛的组合。
 - 季节项本期不做，`seasonal_order` 固定关闭。
 - 输出：
   - `fitted`：训练段的一步向前拟合值。
@@ -240,7 +240,7 @@ lstm_result = run_lstm(train, horizon=horizon, config=lstm_config)
   - `conf_int`：95% 置信区间上下界，对应前端阴影带。
   - `order`、`aic`、`bic`：实际选中的阶数和信息准则。
 
-关于 `d` 的提醒：趋势性明显的合成序列通常 `d = 1` 合适；完全平稳的正弦加噪声序列 `d = 0` 更好。`auto` 模式用 AIC 选择，有时会偏向更复杂的模型，因此界面上保留手动指定阶数的入口。
+关于 `d` 的提醒：趋势性明显的合成序列通常 `d = 1` 合适；完全平稳的正弦加噪声序列 `d = 0` 更好。`d = 2` 虽然能更好地拟合训练段，但二阶差分对末端噪声非常敏感，长步长外推时斜率误差会被放大，预测可能退化成快速发散的直线。默认数据上按 3 个种子对比，`d = 2` 的预测 MAE 明显劣于 `d = 1`，而 AIC 反而偏好 `d = 2`，因此默认把 `d_max` 限制为 1；需要时仍可在界面手动调到 2。`auto` 模式用 AIC 选择，有时会偏向更复杂的模型，因此界面上保留手动指定阶数的入口。
 
 ### 5.4 LSTM 分支
 
@@ -280,7 +280,10 @@ PyTorch 实现，不做序列生成，只做单步预测加递归外推。
 
 ### 5.5 评价指标
 
-两个模型使用同一个指标函数，全部在测试段上计算：
+两个模型使用同一个指标函数，分别在两段上计算：
+
+- 拟合评估：训练段上，一步向前拟合值 `fitted` 与训练实测值对比。
+- 预测评估：测试段上，预测值 `forecast` 与测试实测值对比。
 
 | 指标 | 公式 | 用途 |
 | --- | --- | --- |
@@ -290,9 +293,42 @@ PyTorch 实现，不做序列生成，只做单步预测加递归外推。
 | R² | `1 - SS_res / SS_tot` | 拟合优度，可能为负 |
 | 耗时 | 训练加预测的墙钟时间 | 反映两种方法的计算成本 |
 
+两阶段指标的用途、解读方式和逐点差异见 5.6。
+
 描述统计单独对整条序列计算，不区分模型：样本数、缺失数、均值、标准差、最小值、25/50/75 分位数、最大值、偏度、峰度、ADF 检验的 p 值。ADF 用来提示序列是否平稳，帮助解释 ARIMA 定阶结果。
 
-### 5.6 保证两种模型可比
+### 5.6 拟合评估与预测评估指标说明
+
+拟合评估和预测评估回答的是两个不同问题，不能互相替代：
+
+| 维度 | 拟合评估 | 预测评估 |
+| --- | --- | --- |
+| 对比数据 | 训练段实测值 vs 一步向前拟合值 `fitted` | 测试段实测值 `test_actual` vs 多步预测值 `forecast` |
+| 回答的问题 | 模型是否学到了训练段里的趋势、周期和噪声结构 | 模型能否把学到的结构外推到未来 |
+| 典型期望 | MAE/RMSE 小、R² 接近 1 | 允许比拟合差，但不应出现量级上的劣化 |
+| 常见陷阱 | 高 R² 可能只是记住了噪声，尤其 LSTM | 步长越长误差累积越明显，ARIMA 置信区间同步变宽 |
+
+计算口径：
+
+- 两个阶段共用同一个指标函数 `forecast_metrics(actual, predicted)`，保证量纲和公式一致。
+- 拟合评估用 `actual = train`、`predicted = fitted`。ARIMA 的 `fitted` 是训练段逐点的一步向前拟合值；LSTM 的前 `lookback` 个点没有拟合值，参与计算时自动跳过。
+- 预测评估用 `actual = test_actual`、`predicted = forecast`。ARIMA 为直接多步预测，LSTM 为递归外推。
+- 计算前按点配对剔除缺失值和非有限值；MAPE 只统计 `|y| > 1e-9` 的点；R² 的分母 `SS_tot` 使用当前段实测值的均值。
+
+指标解读：
+
+- MAE、RMSE 与序列同量纲，越小越好；RMSE 恒大于等于 MAE，两者差距越大说明存在个别大误差。
+- MAPE 是相对误差，便于跨序列比较，但实测值接近 0 时不稳定，因此会跳过这些点。
+- R² 最大为 1；等于 0 相当于始终用该段均值预测；为负说明模型还不如直接用均值。
+- 拟合指标好而预测指标差是时序任务的常见现象：ARIMA 在 `d = 2` 时训练段拟合较贴近，但长步长外推会让二阶差分迅速衰减，预测退化为近似直线；LSTM 递归外推也会把预测拉回训练段均值附近。
+
+逐点差异：
+
+- 接口额外返回 `test_actual`，前端「预测与实测差异」表按步列出实测值、两个模型的预测值和误差（预测 − 实测）。
+- 误差正负分别表示高估和低估，可以直观看出误差是随步数累积，还是在某个区间出现系统性偏移。
+- 汇总指标（MAE/RMSE）判断整体好坏，逐点差异用于定位问题出现在哪一段、哪个方向。
+
+### 5.7 保证两种模型可比
 
 - 同一份 `y`，同一个切分点，测试段完全一致。
 - 两边的超参数都不针对当前序列做人工调优，使用界面上的统一默认值，除非用户主动修改。
@@ -343,8 +379,9 @@ POST /api/forecast
       series: {...},
       split_index: 481,
       horizon: 120,
-      arima: { order, aic, bic, fitted, forecast, conf_int, metrics, elapsed_ms },
-      lstm:  { lookback, device, epochs_run, fitted, forecast, loss_curve, metrics, elapsed_ms },
+      test_actual: [...],
+      arima: { order, aic, bic, fitted, forecast, conf_int, fit_metrics, metrics, elapsed_ms },
+      lstm:  { lookback, device, epochs_run, fitted, forecast, loss_curve, fit_metrics, metrics, elapsed_ms },
       stats: {...},
       logs: [...],
       total_ms: 1618.3

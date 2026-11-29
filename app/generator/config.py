@@ -53,7 +53,7 @@ class ComponentConfig:
 class NoiseConfig:
     type: str = "gaussian"
     params: dict[str, Any] = field(default_factory=lambda: {"phi": 0.7, "df": 4.0})
-    variance_range: tuple[float, float] = (1.0, 1.0)
+    variance_range: tuple[float, float] = (1.0, 2.0)
     variance_mode: str = "piecewise"
     segments: int = 4
 
@@ -128,23 +128,23 @@ class GeneratorConfig:
 
 @dataclass
 class ARIMAConfig:
-    auto: bool = True
-    p: int = 1
+    auto: bool = False
+    p: int = 2
     d: int = 1
     q: int = 1
     p_max: int = 2
-    d_max: int = 2
+    d_max: int = 1
     q_max: int = 2
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ARIMAConfig":
         return cls(
-            auto=_as_bool(data.get("auto"), True),
-            p=_as_int(data.get("p"), 1),
+            auto=_as_bool(data.get("auto"), False),
+            p=_as_int(data.get("p"), 2),
             d=_as_int(data.get("d"), 1),
             q=_as_int(data.get("q"), 1),
             p_max=_as_int(data.get("p_max"), 2),
-            d_max=_as_int(data.get("d_max"), 2),
+            d_max=_as_int(data.get("d_max"), 1),
             q_max=_as_int(data.get("q_max"), 2),
         )
 

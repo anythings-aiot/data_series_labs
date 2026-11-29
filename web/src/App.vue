@@ -58,33 +58,97 @@
         <div class="card">
           <div class="card-head">
             <h3>指标对比</h3>
-            <span class="hint">测试段 {{ result?.horizon ?? 0 }} 步</span>
+            <span class="hint">训练段 {{ result?.split_index ?? 0 }} 步 / 测试段 {{ result?.horizon ?? 0 }} 步</span>
           </div>
-          <table v-if="metricRows.length">
-            <thead>
-              <tr>
-                <th>模型</th>
-                <th>MAE</th>
-                <th>RMSE</th>
-                <th>MAPE</th>
-                <th>R²</th>
-                <th>耗时</th>
-                <th>说明</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in metricRows" :key="row.name">
-                <td>{{ row.name }}</td>
-                <td class="mono">{{ fmt(row.mae) }}</td>
-                <td class="mono">{{ fmt(row.rmse) }}</td>
-                <td class="mono">{{ row.mape == null ? "—" : fmt(row.mape) + "%" }}</td>
-                <td class="mono">{{ fmt(row.r2) }}</td>
-                <td class="mono">{{ row.elapsed }}</td>
-                <td>{{ row.note }}</td>
-              </tr>
-            </tbody>
-          </table>
+          <template v-if="result">
+            <div class="metric-block">
+              <h4>拟合评估 <span class="hint">训练段：一步向前拟合值 vs 实测值</span></h4>
+              <table>
+                <thead>
+                  <tr>
+                    <th>模型</th>
+                    <th>MAE</th>
+                    <th>RMSE</th>
+                    <th>MAPE</th>
+                    <th>R²</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in fitRows" :key="row.name">
+                    <td>{{ row.name }}</td>
+                    <td class="mono">{{ fmt(row.mae) }}</td>
+                    <td class="mono">{{ fmt(row.rmse) }}</td>
+                    <td class="mono">{{ row.mape == null ? "—" : fmt(row.mape) + "%" }}</td>
+                    <td class="mono">{{ fmt(row.r2) }}</td>
+                    <td>{{ row.note }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="metric-block">
+              <h4>预测评估 <span class="hint">测试段：预测值 vs 实测值</span></h4>
+              <table>
+                <thead>
+                  <tr>
+                    <th>模型</th>
+                    <th>MAE</th>
+                    <th>RMSE</th>
+                    <th>MAPE</th>
+                    <th>R²</th>
+                    <th>耗时</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in forecastRows" :key="row.name">
+                    <td>{{ row.name }}</td>
+                    <td class="mono">{{ fmt(row.mae) }}</td>
+                    <td class="mono">{{ fmt(row.rmse) }}</td>
+                    <td class="mono">{{ row.mape == null ? "—" : fmt(row.mape) + "%" }}</td>
+                    <td class="mono">{{ fmt(row.r2) }}</td>
+                    <td class="mono">{{ row.elapsed }}</td>
+                    <td>{{ row.note }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </template>
           <p v-else class="empty">运行预测后显示</p>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>预测与实测差异</h3>
+            <span class="hint">测试段 {{ diffRows.length }} 步，误差 = 预测 − 实测</span>
+          </div>
+          <div v-if="diffRows.length" class="diff-table">
+            <table>
+              <thead>
+                <tr>
+                  <th>步</th>
+                  <th>t</th>
+                  <th>实测</th>
+                  <th>ARIMA 预测</th>
+                  <th>ARIMA 误差</th>
+                  <th>LSTM 预测</th>
+                  <th>LSTM 误差</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in diffRows" :key="row.step">
+                  <td class="mono">{{ row.step }}</td>
+                  <td class="mono">{{ fmt(row.t, 1) }}</td>
+                  <td class="mono">{{ fmt(row.actual) }}</td>
+                  <td class="mono">{{ fmt(row.arima) }}</td>
+                  <td class="mono">{{ signed(row.arimaDiff) }}</td>
+                  <td class="mono">{{ fmt(row.lstm) }}</td>
+                  <td class="mono">{{ signed(row.lstmDiff) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="empty">运行预测后显示逐点差异</p>
         </div>
 
         <div class="card">
@@ -413,24 +477,75 @@ const lossOption = computed(() => {
   };
 });
 
-const metricRows = computed(() => {
+function signed(value, digits = 3) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
+  const num = Number(value);
+  const text = Math.abs(num) >= 1000 ? num.toFixed(1) : num.toFixed(digits);
+  return num > 0 ? `+${text}` : text;
+}
+
+const arimaNote = computed(() => {
+  const arima = result.value?.arima;
+  if (!arima) return "";
+  return arima.order ? `ARIMA${arima.order.join(",")}` : arima.error || "拟合失败";
+});
+
+const lstmNote = computed(() => {
+  const lstm = result.value?.lstm;
+  if (!lstm) return "";
+  return `${lstm.epochs_run} 轮 / 窗口 ${lstm.lookback}`;
+});
+
+const fitRows = computed(() => {
   const r = result.value;
   if (!r) return [];
-  const arimaOrder = r.arima?.order ? `ARIMA${r.arima.order.join(",")}` : r.arima?.error || "拟合失败";
+  return [
+    { name: "ARIMA", ...r.arima?.fit_metrics, note: arimaNote.value },
+    { name: "LSTM", ...r.lstm?.fit_metrics, note: lstmNote.value },
+  ];
+});
+
+const forecastRows = computed(() => {
+  const r = result.value;
+  if (!r) return [];
   return [
     {
       name: "ARIMA",
-      ...r.arima.metrics,
+      ...r.arima?.metrics,
       elapsed: `${Math.round(r.arima.elapsed_ms)} ms`,
-      note: arimaOrder,
+      note: arimaNote.value,
     },
     {
       name: "LSTM",
-      ...r.lstm.metrics,
+      ...r.lstm?.metrics,
       elapsed: `${Math.round(r.lstm.elapsed_ms)} ms`,
-      note: `${r.lstm.epochs_run} 轮 / 窗口 ${r.lstm.lookback}`,
+      note: lstmNote.value,
     },
   ];
+});
+
+const diffRows = computed(() => {
+  const r = result.value;
+  const s = series.value;
+  if (!r || !s) return [];
+  const actual = r.test_actual || s.y.slice(r.split_index, r.split_index + r.horizon);
+  const rows = [];
+  for (let i = 0; i < r.horizon; i += 1) {
+    const a = actual[i];
+    const arima = r.arima?.forecast?.[i];
+    const lstm = r.lstm?.forecast?.[i];
+    const finite = (value) => value !== null && value !== undefined && Number.isFinite(Number(value));
+    rows.push({
+      step: i + 1,
+      t: s.t[r.split_index + i],
+      actual: a,
+      arima,
+      arimaDiff: finite(a) && finite(arima) ? Number(arima) - Number(a) : null,
+      lstm,
+      lstmDiff: finite(a) && finite(lstm) ? Number(lstm) - Number(a) : null,
+    });
+  }
+  return rows;
 });
 
 const statRows = computed(() => {
@@ -579,6 +694,34 @@ const statRows = computed(() => {
 .log-elapsed {
   text-align: right;
   color: var(--muted);
+}
+
+.metric-block + .metric-block {
+  margin-top: 16px;
+}
+
+.metric-block h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.metric-block h4 .hint {
+  display: inline;
+  margin: 0 0 0 6px;
+  font-weight: 400;
+}
+
+.diff-table {
+  max-height: 340px;
+  overflow: auto;
+}
+
+.diff-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--card);
 }
 
 @media (max-width: 1080px) {

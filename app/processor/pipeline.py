@@ -71,11 +71,20 @@ def run_forecast(generator: GeneratorConfig, forecast: ForecastConfig) -> dict:
     add_step(logs, "lstm", lstm_message, lstm_result.get("elapsed_ms", 0.0))
 
     started = time.perf_counter()
+    if arima_result.get("fitted"):
+        arima_result["fit_metrics"] = forecast_metrics(train, arima_result["fitted"])
+    if lstm_result.get("fitted"):
+        lstm_result["fit_metrics"] = forecast_metrics(train, lstm_result["fitted"])
     if arima_result.get("forecast") and arima_result["forecast"][0] is not None:
         arima_result["metrics"] = forecast_metrics(test, arima_result["forecast"])
     if lstm_result.get("forecast") and lstm_result["forecast"][0] is not None:
         lstm_result["metrics"] = forecast_metrics(test, lstm_result["forecast"])
-    add_step(logs, "metrics", "指标计算完成（MAE / RMSE / MAPE / R²）", elapsed_ms(started))
+    add_step(
+        logs,
+        "metrics",
+        "指标计算完成（拟合段与预测段：MAE / RMSE / MAPE / R²）",
+        elapsed_ms(started),
+    )
 
     started = time.perf_counter()
     stats = describe_series(clean, missing)
@@ -88,6 +97,7 @@ def run_forecast(generator: GeneratorConfig, forecast: ForecastConfig) -> dict:
         "series": series,
         "split_index": split,
         "horizon": len(test),
+        "test_actual": [round(float(v), 6) for v in test],
         "stats": stats,
         "arima": arima_result,
         "lstm": lstm_result,
