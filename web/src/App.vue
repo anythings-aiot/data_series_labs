@@ -263,6 +263,17 @@ function fmt(value, digits = 3) {
   return String(value);
 }
 
+function yAxisLeft(values) {
+  let maxAbs = 0;
+  (values || []).forEach((value) => {
+    const num = Math.abs(Number(value));
+    if (Number.isFinite(num) && num > maxAbs) maxAbs = num;
+  });
+  const digits = String(Math.round(maxAbs)).length;
+  const labelChars = digits + Math.floor((digits - 1) / 3);
+  return Math.max(56, labelChars * 7 + 18);
+}
+
 function futureLabels(s, extra) {
   if (!extra) return [];
   const meta = s.meta || {};
@@ -451,7 +462,7 @@ const overviewOption = computed(() => {
     color: ["#2b6cb0", "#9aa5b1"],
     tooltip: { trigger: "axis" },
     legend: { data: hasBaseline ? [actualName, "基准曲线"] : [actualName], top: 0 },
-    grid: { left: 56, right: 24, top: 36, bottom: 52 },
+    grid: { left: yAxisLeft(hasBaseline ? [...s.y, ...s.baseline] : s.y), right: 24, top: 36, bottom: 52 },
     xAxis: {
       type: "category",
       data: labels,
@@ -501,11 +512,21 @@ const forecastOption = computed(() => {
     }
   });
 
+  const axisValues = [
+    ...s.y,
+    ...(r.arima?.fitted || []),
+    ...(r.lstm?.fitted || []),
+    ...(r.arima?.forecast || []),
+    ...(r.lstm?.forecast || []),
+    ...(ci.lower || []),
+    ...(ci.upper || []),
+  ];
+
   return {
     color: ["#9aa5b1", "#e8a33d", "#d96c3f", "#2f855a", "#2b6cb0"],
     tooltip: { trigger: "axis" },
     legend: { top: 0, data: [actualName, "ARIMA 拟合", "LSTM 拟合", "ARIMA 预测", "LSTM 预测"] },
-    grid: { left: 56, right: 30, top: 40, bottom: 52 },
+    grid: { left: yAxisLeft(axisValues), right: 30, top: 40, bottom: 52 },
     xAxis: {
       type: "category",
       data: labels,
@@ -567,11 +588,12 @@ const forecastOption = computed(() => {
 const lossOption = computed(() => {
   const curve = result.value?.lstm?.loss_curve;
   if (!curve || !curve.length) return null;
+  const lossValues = curve.flatMap((point) => [point.train_loss, point.val_loss]);
   return {
     color: ["#2b6cb0", "#d96c3f"],
     tooltip: { trigger: "axis" },
     legend: { data: ["训练损失", "验证损失"], top: 0 },
-    grid: { left: 56, right: 24, top: 36, bottom: 32 },
+    grid: { left: yAxisLeft(lossValues), right: 24, top: 36, bottom: 32 },
     xAxis: { type: "category", data: curve.map((point) => String(point.epoch)), name: "轮次", boundaryGap: false },
     yAxis: { type: "value", scale: true, name: "MSE" },
     series: [
